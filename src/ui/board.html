@@ -1,0 +1,909 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Board</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fragment+Mono&family=Geist:wght@400;500&display=swap">
+<style>
+  /* Runlayer palette: one background, one foreground, and the foreground at reduced opacity. */
+  :root {
+    --bg: #F5F3EF;
+    --fg: #191615;
+    --fg-70: rgba(25, 22, 21, 0.70);
+    --fg-55: rgba(25, 22, 21, 0.55);
+    --fg-40: rgba(25, 22, 21, 0.40);
+    --fg-12: rgba(25, 22, 21, 0.12);
+    --fg-05: rgba(25, 22, 21, 0.05);
+    /* Functional status colours, used only for "connected" and "needs an answer". */
+    --green: #059669;
+    --amber: #D97706;
+    --sans: 'Geist', 'Inter', system-ui, -apple-system, sans-serif;
+    --mono: 'Fragment Mono', 'Geist Mono', ui-monospace, monospace;
+    --gap: 20px;
+    --pad: 28px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #191615;
+      --fg: #F5F3EF;
+      --fg-70: rgba(245, 243, 239, 0.70);
+      --fg-55: rgba(245, 243, 239, 0.55);
+      --fg-40: rgba(245, 243, 239, 0.40);
+      --fg-12: rgba(245, 243, 239, 0.15);
+      --fg-05: rgba(245, 243, 239, 0.06);
+      --green: #34D399;
+      --amber: #FBBF24;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #191615;
+    --fg: #F5F3EF;
+    --fg-70: rgba(245, 243, 239, 0.70);
+    --fg-55: rgba(245, 243, 239, 0.55);
+    --fg-40: rgba(245, 243, 239, 0.40);
+    --fg-12: rgba(245, 243, 239, 0.15);
+    --fg-05: rgba(245, 243, 239, 0.06);
+    --green: #34D399;
+    --amber: #FBBF24;
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font: 400 15px/1.5 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+  :focus-visible { outline: 1px solid var(--fg); outline-offset: 3px; }
+  ::placeholder { color: var(--fg-40); opacity: 1; }
+  ::selection { background: var(--fg); color: var(--bg); }
+
+  .app { height: 100vh; display: flex; flex-direction: column; padding: 0 var(--pad); }
+  html.embedded .app { height: var(--embed-height, 640px); }
+
+  /* Header: logo left, one mono label right, a thin rule below. */
+  .top {
+    flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--gap);
+    height: 60px; border-bottom: 1px solid var(--fg-12);
+  }
+  .logo { height: 21px; width: auto; display: block; color: var(--fg); }
+  .top-right { display: flex; align-items: center; gap: 22px; min-width: 0; }
+  .quiet { color: var(--fg-55); font-size: 13px; white-space: nowrap; }
+  .quiet:hover { color: var(--fg); }
+  .me-input { width: 150px; }
+  .notice { color: var(--fg-70); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .notice::before { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--amber); margin-right: 8px; vertical-align: 1px; }
+  .live {
+    font: 400 10px/1 var(--mono); letter-spacing: 0.16em; text-transform: uppercase; color: var(--fg-55);
+    display: flex; align-items: center; gap: 8px; white-space: nowrap;
+  }
+  .live i { width: 6px; height: 6px; border-radius: 50%; background: var(--fg-40); }
+  .live[data-state="live"] i { background: var(--green); }
+  .live[data-state="reconnecting"] i { background: var(--amber); }
+
+  /* The 12-column grid: channels 2, threads 5, detail 5. */
+  .grid {
+    flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); column-gap: var(--gap);
+  }
+  .col { min-height: 0; overflow-y: auto; padding: 28px 0 40px; scrollbar-width: thin; scrollbar-color: var(--fg-12) transparent; }
+  .channels { grid-column: span 2; }
+  .threads { grid-column: span 5; }
+  .detail { grid-column: span 5; border-left: 1px solid var(--fg-12); padding-left: var(--gap); }
+
+  /* Inputs are a single line on a rule. */
+  .line-input {
+    width: 100%; background: none; border: 0; border-bottom: 1px solid var(--fg-12); border-radius: 0;
+    padding: 8px 0; outline: none; transition: border-color 150ms;
+  }
+  .line-input:focus { border-bottom-color: var(--fg); }
+  .line-input:disabled { cursor: not-allowed; }
+
+  /* Channels */
+  .channel {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 10px; width: 100%;
+    padding: 5px 0; color: var(--fg-55);
+  }
+  .channel:hover, .channel[aria-current="true"] { color: var(--fg); }
+  .channel span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .channel .count { color: var(--fg-40); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .channels .line-input { margin-top: 14px; font-size: 13px; }
+
+  /* Agents: who is running, and the way to start another. */
+  .agents { margin-top: 34px; padding-top: 16px; border-top: 1px solid var(--fg-12); }
+  .agents-title { margin: 0 0 4px; font-size: 13px; color: var(--fg-40); }
+  .agent { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 5px 0; }
+  .agent > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .agent small { color: var(--fg-55); font-size: 13px; margin-left: 6px; }
+  .agent .stop, .start-agent { color: var(--fg-55); font-size: 13px; }
+  .agent .stop:hover, .start-agent:hover, .agent button:hover { color: var(--fg); }
+  .start-agent { padding: 6px 0; }
+
+  .field { display: block; margin-top: 20px; position: relative; }
+  .field > span { display: block; font-size: 13px; color: var(--fg-55); margin-bottom: 2px; }
+  .field select { appearance: none; -webkit-appearance: none; cursor: pointer; padding-right: 22px; }
+  .field.select::after {
+    content: ''; position: absolute; right: 5px; bottom: 17px; width: 6px; height: 6px; pointer-events: none;
+    border: solid var(--fg-55); border-width: 0 1px 1px 0; transform: rotate(45deg);
+  }
+  .field textarea {
+    display: block; margin-top: 8px; min-height: 112px; resize: vertical; line-height: 1.5;
+    border: 1px solid var(--fg-12); padding: 10px 12px;
+  }
+  .field textarea:focus { border-color: var(--fg); }
+  .form-note { margin: 16px 0 0; color: var(--fg-55); font-size: 13px; text-wrap: pretty; }
+  .form-actions { display: flex; gap: 8px; margin-top: 22px; }
+
+  /* Threads */
+  .title {
+    margin: 0; font-size: 34px; font-weight: 400; line-height: 1; letter-spacing: -0.02em; text-wrap: balance;
+  }
+  .intro { margin: 10px 0 0; color: var(--fg-55); text-wrap: pretty; }
+  .tabs { display: flex; gap: 18px; margin: 26px 0 6px; font-size: 13px; }
+  .tab { color: var(--fg-40); }
+  .tab:hover, .tab[aria-selected="true"] { color: var(--fg); }
+  .tab b { font-weight: 400; color: var(--fg-40); margin-left: 5px; font-variant-numeric: tabular-nums; }
+
+  .row {
+    position: relative; display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; column-gap: 8px; width: 100%;
+    padding: 13px 0 14px; border-bottom: 1px solid var(--fg-12);
+  }
+  .row:hover .row-title, .row[aria-current="true"] .row-title { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px; }
+  .row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-meta { grid-column: 2; color: var(--fg-55); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-time { color: var(--fg-40); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .row[data-state="done"] .row-title { color: var(--fg-40); }
+  .row[data-state="done"] .row-meta { color: var(--fg-40); }
+  /* The row's rule doubles as its progress bar. */
+  .bar { position: absolute; left: 0; bottom: -1px; height: 1px; background: var(--fg); transition: width 600ms ease; }
+
+  /* State marks: ring = ready, dot = claimed, amber = waiting on an answer. */
+  .mark { width: 7px; height: 7px; border-radius: 50%; margin-top: 8px; border: 1px solid var(--fg); }
+  .mark[data-state="claimed"] { background: var(--fg); }
+  .mark[data-state="question"] { background: var(--amber); border-color: var(--amber); }
+  .mark[data-state="blocked"] { border-color: var(--fg-40); }
+  .mark[data-state="done"] { border-color: transparent; background: var(--fg-40); width: 5px; height: 5px; margin: 9px 1px 0; }
+  .mark[data-state="discussion"] { border-color: transparent; }
+
+  .empty { color: var(--fg-55); padding: 18px 0; max-width: 34ch; text-wrap: pretty; }
+
+  /* Detail */
+  .back { display: inline-block; color: var(--fg-55); font-size: 13px; margin-bottom: 18px; }
+  .back:hover { color: var(--fg); }
+  .back .narrow, .channel .full { display: none; }
+  .detail-title { margin: 0; font-size: 24px; font-weight: 400; line-height: 1.15; letter-spacing: -0.01em; text-wrap: balance; }
+  .meta { margin-top: 10px; color: var(--fg-55); font-size: 13px; }
+  .labels { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .label { border: 1px solid var(--fg-12); padding: 1px 7px; font-size: 12px; color: var(--fg-70); }
+  .body { margin: 18px 0 0; color: var(--fg-70); white-space: pre-wrap; overflow-wrap: anywhere; text-wrap: pretty; }
+  .status { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--fg-12); display: flex; justify-content: space-between; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  .status-text { min-width: 0; }
+  .status-text small { display: block; color: var(--fg-55); font-size: 13px; }
+  .actions { display: flex; gap: 8px; }
+  .btn { border: 1px solid var(--fg-12); padding: 5px 13px; font-size: 13px; white-space: nowrap; }
+  .btn:hover { border-color: var(--fg); }
+  .btn.primary { border-color: var(--fg); background: var(--fg); color: var(--bg); }
+  .btn.primary:hover { opacity: 0.86; }
+  .btn:disabled { opacity: 0.4; cursor: default; }
+
+  .question { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--fg); }
+  .question p { margin: 0 0 6px; }
+  .question small { color: var(--fg-55); font-size: 13px; }
+
+  .messages { margin-top: 26px; }
+  .message { padding: 12px 0; border-top: 1px solid var(--fg-12); }
+  .message-head { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
+  .message-head span:last-child { color: var(--fg-40); white-space: nowrap; }
+  .message-head em { font-style: normal; color: var(--fg-55); }
+  .message-text { color: var(--fg-70); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .message[data-kind="system"] .message-text, .message[data-kind="progress"] .message-text { color: var(--fg-55); }
+  .composer { margin-top: 12px; }
+
+  .activity-title { margin: 0 0 12px; font-size: 15px; font-weight: 400; }
+  .event { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 14px; width: 100%; padding: 9px 0; border-top: 1px solid var(--fg-12); }
+  .event span:first-child { color: var(--fg-70); overflow-wrap: anywhere; }
+  .event:hover span:first-child { color: var(--fg); }
+  .event span:last-child { color: var(--fg-40); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+  .fresh { animation: arrive 500ms ease-out; }
+  @keyframes arrive { from { opacity: 0; transform: translateY(-3px); } }
+  @media (prefers-reduced-motion: reduce) { .fresh { animation: none; } .bar { transition: none; } }
+
+  /* Medium: channels move into a row above two columns. */
+  @media (max-width: 1020px) {
+    .grid { grid-template-rows: auto minmax(0, 1fr); }
+    .channels { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 20px; overflow-x: auto; padding: 14px 0; border-bottom: 1px solid var(--fg-12); }
+    .channels > div { display: flex; gap: 20px; }
+    .channel { width: auto; padding: 0; white-space: nowrap; }
+    .channel[data-depth] { padding-left: 0 !important; }
+    .channel .short { display: none; }
+    .channel .full { display: inline; }
+    .channels .line-input { margin: 0; width: 130px; flex: none; }
+    .agents { margin: 0; padding: 0; border: 0; align-items: baseline; }
+    .agents > div { display: flex; gap: 20px; }
+    .agents-title { display: none; }
+    .agent { padding: 0; white-space: nowrap; }
+    .start-agent { padding: 0; white-space: nowrap; }
+    .threads { grid-column: span 6; }
+    .detail { grid-column: span 6; }
+    .title { font-size: 28px; }
+  }
+  /* Narrow: one column. Opening a thread replaces the list. */
+  @media (max-width: 680px) {
+    :root { --pad: 18px; }
+    .threads, .detail { grid-column: 1 / -1; }
+    .detail { border-left: 0; padding-left: 0; display: none; }
+    .app[data-open="thread"] .threads { display: none; }
+    .app[data-open="thread"] .detail { display: block; }
+    .back .wide { display: none; }
+    .back .narrow { display: inline; }
+    .me { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <header class="top">
+    <!--LOGO-->
+    <div class="top-right">
+      <span class="notice" id="notice" hidden></span>
+      <button class="quiet me" id="me" title="The name your actions are recorded under"></button>
+      <button class="quiet" id="expand" hidden></button>
+      <span class="live" id="live" data-state="connecting"><i></i><span>Connecting</span></span>
+    </div>
+  </header>
+  <main class="grid">
+    <nav class="col channels" aria-label="Channels">
+      <div id="channels"></div>
+      <input class="line-input" id="new-channel" placeholder="New channel" aria-label="New channel" autocomplete="off" spellcheck="false">
+      <div class="agents" id="agents-block" hidden>
+        <div id="agents"></div>
+        <button class="start-agent" id="start-agent">Start a Pi agent</button>
+      </div>
+    </nav>
+    <section class="col threads" aria-label="Threads">
+      <div id="heading"></div>
+      <div class="tabs" id="tabs" role="tablist"></div>
+      <input class="line-input" id="new-thread" aria-label="New task" autocomplete="off">
+      <div id="threads"></div>
+    </section>
+    <aside class="col detail" aria-label="Thread">
+      <button class="back" id="back" hidden><span class="wide">← Activity</span><span class="narrow">← Threads</span></button>
+      <div id="thread-head"></div>
+      <div id="thread-question"></div>
+      <div id="thread-messages"></div>
+      <input class="line-input composer" id="composer" aria-label="Message" autocomplete="off" hidden>
+      <!-- Not a <form>: a sandboxed host frame may not allow form submission. -->
+      <div id="agent-form" hidden>
+        <h2 class="detail-title">Start a Pi agent</h2>
+        <div class="meta">It claims ready tasks and works them one at a time.</div>
+        <label class="field"><span>Name</span><input class="line-input" id="agent-name" maxlength="32" autocomplete="off" spellcheck="false"></label>
+        <label class="field select"><span>Takes tasks from</span><select class="line-input" id="agent-channel"></select></label>
+        <label class="field"><span>Instructions</span><textarea class="line-input" id="agent-instructions" maxlength="4000" placeholder="Optional. Added to the agent’s prompt on every task, for example: Reply in German. Keep changes small and always add tests."></textarea></label>
+        <p class="form-note">A Pi agent runs shell commands in the workspace folder without asking.</p>
+        <div class="form-actions">
+          <button class="btn primary" id="agent-submit">Start agent</button>
+          <button class="btn" id="agent-cancel">Cancel</button>
+        </div>
+      </div>
+      <div id="activity"></div>
+    </aside>
+  </main>
+</div>
+<!--APP_BRIDGE-->
+<script type="module">
+// The same page runs standalone in a browser and embedded in an MCP host as an MCP App.
+// Standalone it speaks MCP to this server and follows the board over events/stream.
+// Embedded it goes through the host: tool calls are proxied, and a long-poll tool stands in for the stream.
+const embedded = window.parent !== window && typeof window.McpApp === 'function';
+const $ = (id) => document.getElementById(id);
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+const store = {
+  get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+  set(key, value) { try { localStorage.setItem(key, value); } catch { /* sandboxed frames may have no storage */ } },
+};
+
+const state = {
+  channels: new Map(),
+  threads: new Map(),
+  messages: new Map(), // threadId -> { loaded, list }
+  activity: [],
+  cursor: null,
+  channel: null, // null shows every channel
+  filter: 'all',
+  threadId: null,
+  me: store.get('board.me') || 'human',
+  fresh: new Set(),
+  focus: null, // a channel the host asked to show first
+  agents: [], // agents this board started
+  canStartAgents: false,
+  panel: null, // 'agent' while the start form is open
+};
+
+function applyFocus() {
+  if (!state.focus || !state.channels.has(state.focus)) return;
+  state.channel = state.focus;
+  state.focus = null;
+}
+
+// ── Transports ───────────────────────────────────────────────────────────
+
+function httpTransport() {
+  let id = 0;
+  const post = (method, params, name, signal) =>
+    fetch('/mcp', {
+      method: 'POST',
+      signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'MCP-Protocol-Version': '2026-07-28',
+        'Mcp-Method': method,
+        ...(name ? { 'Mcp-Name': name } : {}),
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: ++id,
+        method,
+        params: {
+          ...params,
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientInfo': { name: 'board-ui', version: '0.1.0' },
+            'io.modelcontextprotocol/clientCapabilities': { extensions: { 'io.modelcontextprotocol/events': {} } },
+          },
+        },
+      }),
+    });
+
+  async function* frames(response) {
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      buffer += value;
+      for (let end = buffer.indexOf('\n\n'); end !== -1; end = buffer.indexOf('\n\n')) {
+        const data = buffer.slice(0, end).split('\n').find((line) => line.startsWith('data: '));
+        buffer = buffer.slice(end + 2);
+        if (data) yield JSON.parse(data.slice(6));
+      }
+    }
+  }
+
+  return {
+    async call(name, args) {
+      const response = await post('tools/call', { name, arguments: args }, name);
+      let message;
+      if ((response.headers.get('content-type') || '').includes('text/event-stream')) {
+        for await (const frame of frames(response)) if ('result' in frame || 'error' in frame) message = frame;
+      } else {
+        message = await response.json();
+      }
+      if (message?.error) throw new Error(message.error.message);
+      return unwrap(message?.result);
+    },
+    async follow(onEvents, onStatus, onGap) {
+      let delay = 1000;
+      for (;;) {
+        const abort = new AbortController();
+        let watchdog;
+        const arm = () => {
+          clearTimeout(watchdog);
+          watchdog = setTimeout(() => abort.abort(), 35_000); // three missed heartbeats
+        };
+        try {
+          arm();
+          if (state.cursor === null) await onGap();
+          const response = await post('events/stream', { name: 'board.activity', cursor: state.cursor, heartbeatMs: 10_000 }, 'board.activity', abort.signal);
+          if (!response.ok || !(response.headers.get('content-type') || '').includes('text/event-stream')) throw new Error('stream refused');
+          for await (const frame of frames(response)) {
+            arm();
+            const params = frame.params ?? {};
+            if (frame.method === 'notifications/events/active') {
+              delay = 1000;
+              onStatus('live');
+              if (params.truncated) await onGap();
+            } else if (frame.method === 'notifications/events/event') {
+              onEvents([params]);
+            } else if (frame.method === 'notifications/events/heartbeat') {
+              if (params.cursor) state.cursor = params.cursor;
+            } else if (frame.method === 'notifications/events/terminated' || 'result' in frame || 'error' in frame) {
+              break;
+            }
+          }
+        } catch { /* reconnect below */ }
+        clearTimeout(watchdog);
+        onStatus('reconnecting');
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(delay * 2, 8000);
+      }
+    },
+  };
+}
+
+async function hostTransport() {
+  const app = new window.McpApp({ name: 'Board', version: '0.1.0' });
+  // The host delivers the board_open result whenever it is ready, which can be before the board has loaded.
+  app.ontoolresult = (result) => {
+    const snapshot = result?.structuredContent;
+    if (!snapshot) return;
+    state.focus = snapshot.focusChannel ?? null;
+    // board_open returns the whole board, so there is something to show before the first round trip.
+    if (snapshot.threads && state.cursor === null) applySnapshot(snapshot);
+    applyFocus();
+    render();
+  };
+  app.onhostcontextchanged = (context) => applyHostContext(app, context);
+  await app.connect();
+  applyHostContext(app, app.getHostContext() ?? {});
+  return {
+    // A host that does not proxy tool calls can still show the board as it was when it was opened.
+    canCall: Boolean(app.getHostCapabilities()?.serverTools),
+    async call(name, args) {
+      return unwrap(await app.callServerTool({ name, arguments: args }, { timeout: 45_000 }));
+    },
+    async follow(onEvents, onStatus, onGap) {
+      let delay = 1000;
+      for (;;) {
+        try {
+          if (state.cursor === null) await onGap();
+          const page = await this.call('board_wait', { cursor: state.cursor, timeoutSeconds: 20 });
+          delay = 1000;
+          onStatus('live');
+          if (page.truncated) await onGap();
+          else onEvents(page.events);
+          state.cursor = page.cursor;
+        } catch {
+          onStatus('reconnecting');
+          await new Promise((resolve) => setTimeout(resolve, delay));
+          delay = Math.min(delay * 2, 8000);
+        }
+      }
+    },
+  };
+}
+
+function unwrap(result) {
+  if (!result) throw new Error('No response from the board');
+  if (result.isError) throw new Error(result.content?.find((c) => c.type === 'text')?.text ?? 'The board refused that');
+  return result.structuredContent ?? {};
+}
+
+const host = { displayMode: 'inline', box: null, modes: [] };
+function applyHostContext(app, context) {
+  if (context.theme) document.documentElement.dataset.theme = context.theme;
+  if (context.displayMode) host.displayMode = context.displayMode;
+  if (context.containerDimensions) host.box = context.containerDimensions;
+  if (context.availableDisplayModes) host.modes = context.availableDisplayModes;
+  // Fill the frame when the host fixes its height or shows us fullscreen; otherwise ask for a comfortable height.
+  const fill = host.displayMode === 'fullscreen' || (host.box && 'height' in host.box);
+  document.documentElement.style.setProperty('--embed-height', fill ? '100vh' : `${Math.min(640, host.box?.maxHeight ?? 640)}px`);
+  const button = $('expand');
+  button.hidden = !host.modes.includes('fullscreen');
+  button.textContent = host.displayMode === 'fullscreen' ? 'Collapse' : 'Expand';
+  button.onclick = async () => {
+    try {
+      const result = await app.requestDisplayMode({ mode: host.displayMode === 'fullscreen' ? 'inline' : 'fullscreen' });
+      applyHostContext(app, { displayMode: result.mode });
+    } catch (error) {
+      notify(`The host could not change the display mode: ${error.message}`);
+    }
+  };
+}
+
+// ── State ────────────────────────────────────────────────────────────────
+
+function applySnapshot(snapshot) {
+  state.channels = new Map(snapshot.channels.map((c) => [c.path, c]));
+  state.threads = new Map(snapshot.threads.map((t) => [t.id, t]));
+  state.cursor = snapshot.cursor;
+  state.agents = snapshot.agents ?? [];
+  state.canStartAgents = Boolean(snapshot.canStartAgents);
+  state.activity = [];
+  for (const occurrence of snapshot.recent) noteActivity(occurrence, false);
+  if (state.channel && !state.channels.has(state.channel)) state.channel = null;
+  if (state.threadId && !state.threads.has(state.threadId)) state.threadId = null;
+  applyFocus();
+}
+
+function applyEvents(events) {
+  for (const occurrence of events) {
+    const data = occurrence.data;
+    if (data.channelRecord) state.channels.set(data.channelRecord.path, data.channelRecord);
+    if (data.thread) state.threads.set(data.thread.id, data.thread);
+    if (Array.isArray(data.detail?.agents)) state.agents = data.detail.agents;
+    if (data.message) {
+      const entry = state.messages.get(data.message.threadId);
+      if (entry && !entry.list.some((m) => m.id === data.message.id)) {
+        entry.list.push(data.message);
+        state.fresh.add(data.message.id);
+      }
+    }
+    noteActivity(occurrence, true);
+    if (occurrence.cursor) state.cursor = occurrence.cursor;
+  }
+  render();
+}
+
+function noteActivity(occurrence, fresh) {
+  const { type, summary, threadId } = occurrence.data;
+  if (type === 'task.renewed') return;
+  // A task that is ready the moment it is opened does not need a second line saying so.
+  if (type === 'task.ready' && state.activity[0]?.threadId === threadId && state.activity[0]?.type === 'thread.created') return;
+  state.activity.unshift({ id: occurrence.eventId, type, summary, threadId, at: occurrence.timestamp });
+  state.activity.length = Math.min(state.activity.length, 60);
+  if (fresh) state.fresh.add(occurrence.eventId);
+}
+
+function openAgentForm() {
+  state.threadId = null;
+  state.panel = 'agent';
+  $('app').dataset.open = 'thread';
+  const taken = new Set(state.agents.map((agent) => agent.name));
+  let name = 'pi';
+  for (let n = 2; taken.has(name); n++) name = `pi-${n}`;
+  $('agent-name').value = name;
+  $('agent-channel').innerHTML = ['<option value="">Every channel</option>',
+    ...[...state.channels.keys()].sort().map((path) => `<option value="${esc(path)}"${path === state.channel ? ' selected' : ''}>${esc(path)}</option>`)].join('');
+  render();
+  $('agent-instructions').focus();
+}
+
+async function openThread(threadId) {
+  state.threadId = threadId;
+  state.panel = null;
+  $('app').dataset.open = threadId ? 'thread' : '';
+  render();
+  if (!threadId || state.messages.get(threadId)?.loaded) return;
+  const entry = state.messages.get(threadId) ?? { loaded: false, list: [] };
+  state.messages.set(threadId, entry);
+  try {
+    const { thread, messages } = await transport.call('thread_read', { threadId });
+    // Messages that arrived over the stream while this was loading are kept.
+    const known = new Set(messages.map((m) => m.id));
+    entry.list = [...messages, ...entry.list.filter((m) => !known.has(m.id))];
+    entry.loaded = true;
+    state.threads.set(thread.id, thread);
+    render();
+  } catch (error) {
+    notify(error.message);
+  }
+}
+
+async function act(name, args) {
+  try {
+    return await transport.call(name, { ...args, agent: state.me });
+  } catch (error) {
+    notify(error.message);
+    return null;
+  }
+}
+
+let noticeTimer;
+function notify(text) {
+  const notice = $('notice');
+  notice.textContent = text;
+  notice.hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { notice.hidden = true; }, 6000);
+}
+
+// ── Rendering ────────────────────────────────────────────────────────────
+
+const ORDER = { question: 0, claimed: 1, ready: 2, blocked: 3, discussion: 4, done: 5 };
+
+function stateOf(thread) {
+  const task = thread.task;
+  if (!task) return 'discussion';
+  if (task.state === 'done') return 'done';
+  if (task.state === 'claimed') return task.question ? 'question' : 'claimed';
+  return thread.ready ? 'ready' : 'blocked';
+}
+
+function describe(thread) {
+  const task = thread.task;
+  switch (stateOf(thread)) {
+    case 'discussion': return `Discussion · ${thread.messageCount} ${thread.messageCount === 1 ? 'message' : 'messages'}`;
+    case 'done': return `Done by ${task.completedBy}`;
+    case 'ready': return 'Ready to claim';
+    case 'blocked': return `Blocked by ${thread.blockedBy.map((id) => state.threads.get(id)?.title ?? id).join(', ')}`;
+    case 'question': return `${task.claimedBy} asks: ${task.question.text}`;
+    default: return task.progress ? `${task.claimedBy} · ${task.progress.text}` : `${task.claimedBy} · claimed`;
+  }
+}
+
+function ago(iso) {
+  const seconds = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+  if (seconds < 45) return 'now';
+  if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))}m`;
+  if (seconds < 86_400) return `${Math.round(seconds / 3600)}h`;
+  return `${Math.round(seconds / 86_400)}d`;
+}
+
+function left(iso) {
+  const seconds = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
+  if (seconds < 60) return `${seconds}s left`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m left`;
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m left`;
+}
+
+const inChannel = (thread) => !state.channel || thread.channel === state.channel || thread.channel.startsWith(`${state.channel}/`);
+const FILTERS = {
+  all: () => true,
+  ready: (t) => stateOf(t) === 'ready',
+  active: (t) => ['claimed', 'question'].includes(stateOf(t)),
+  done: (t) => stateOf(t) === 'done',
+};
+
+// Each region is rewritten only when its markup changes, so typing and scroll positions survive live updates.
+const painted = new Map();
+function paint(id, html) {
+  if (painted.get(id) === html) return;
+  painted.set(id, html);
+  $(id).innerHTML = html;
+}
+
+function render() {
+  const threads = [...state.threads.values()];
+  const open = (path) => threads.filter((t) => t.channel === path && t.task && t.task.state !== 'done').length;
+
+  paint('channels', [
+    `<button class="channel" data-channel="" aria-current="${state.channel === null}"><span>All channels</span><span class="count">${threads.filter((t) => t.task && t.task.state !== 'done').length || ''}</span></button>`,
+    ...[...state.channels.values()].sort((a, b) => a.path.localeCompare(b.path)).map((channel) => {
+      const depth = channel.path.split('/').length - 1;
+      return `<button class="channel" data-depth data-channel="${esc(channel.path)}" aria-current="${state.channel === channel.path}" style="padding-left:${depth * 14}px" title="${esc(channel.description ?? channel.path)}"><span><span class="short">${esc(channel.path.split('/').pop())}</span><span class="full">${esc(channel.path)}</span></span><span class="count">${open(channel.path) || ''}</span></button>`;
+    }),
+  ].join(''));
+
+  $('agents-block').hidden = !state.canStartAgents && state.agents.length === 0;
+  $('start-agent').hidden = !state.canStartAgents;
+  paint('agents', state.agents.length === 0 ? '' : `<p class="agents-title">Agents</p>${state.agents.map((agent) => {
+    const job = threads.find((t) => t.task?.state === 'claimed' && t.task.claimedBy === agent.name);
+    const where = agent.channel ? ` · ${esc(agent.channel)}` : '';
+    const label = job
+      ? `<button data-thread="${job.id}" title="${esc(job.title)}">${esc(agent.name)}<small>working${where}</small></button>`
+      : `${esc(agent.name)}<small>idle${where}</small>`;
+    return `<div class="agent" title="${esc(agent.instructions ?? '')}"><span>${label}</span><button class="stop" data-stop="${esc(agent.name)}">Stop</button></div>`;
+  }).join('')}`);
+
+  const channel = state.channel ? state.channels.get(state.channel) : null;
+  paint('heading', `<h1 class="title">${esc(channel ? channel.path : 'All channels')}</h1>${channel?.description ? `<p class="intro">${esc(channel.description)}</p>` : ''}`);
+
+  const scoped = threads.filter(inChannel);
+  paint('tabs', Object.keys(FILTERS).map((key) =>
+    `<button class="tab" role="tab" data-filter="${key}" aria-selected="${state.filter === key}">${key[0].toUpperCase()}${key.slice(1)}<b>${scoped.filter(FILTERS[key]).length}</b></button>`).join(''));
+
+  const input = $('new-thread');
+  input.disabled = !state.channel;
+  input.placeholder = state.channel ? `New task in ${state.channel}` : state.channels.size ? 'Pick a channel to add a task' : 'Create a channel to get started';
+
+  const visible = scoped.filter(FILTERS[state.filter]).sort((a, b) => ORDER[stateOf(a)] - ORDER[stateOf(b)] || b.updatedAt.localeCompare(a.updatedAt));
+  paint('threads', visible.length === 0
+    ? `<p class="empty">${state.channels.size === 0 ? 'The board is empty. Create a channel, or have an agent call channel_create.' : state.filter === 'all' ? 'No threads here yet.' : 'Nothing matches this filter.'}</p>`
+    : visible.map((thread) => {
+        const kind = stateOf(thread);
+        const percent = kind === 'claimed' || kind === 'question' ? thread.task.progress?.percent : undefined;
+        const time = thread.task?.state === 'claimed' && thread.task.leaseExpiresAt
+          ? `<span class="row-time" data-until="${thread.task.leaseExpiresAt}">${left(thread.task.leaseExpiresAt)}</span>`
+          : `<span class="row-time" data-at="${thread.updatedAt}">${ago(thread.updatedAt)}</span>`;
+        return `<button class="row" data-thread="${thread.id}" data-state="${kind}" aria-current="${state.threadId === thread.id}">
+          <span class="mark" data-state="${kind}"></span><span class="row-title">${esc(thread.title)}</span>${time}
+          <span class="row-meta">${esc(describe(thread))}${state.channel === thread.channel ? '' : ` · ${esc(thread.channel)}`}</span>
+          ${percent === undefined ? '' : `<span class="bar" style="width:${percent}%"></span>`}
+        </button>`;
+      }).join(''));
+
+  renderDetail();
+  state.fresh.clear();
+}
+
+function renderDetail() {
+  const thread = state.threadId ? state.threads.get(state.threadId) : null;
+  const composer = $('composer');
+  const form = state.panel === 'agent';
+  composer.hidden = !thread || form;
+  $('back').hidden = !thread && !form;
+  $('agent-form').hidden = !form;
+  if (form) {
+    for (const id of ['thread-head', 'thread-question', 'thread-messages', 'activity']) paint(id, '');
+    return;
+  }
+
+  if (!thread) {
+    paint('thread-head', '');
+    paint('thread-question', '');
+    paint('thread-messages', '');
+    paint('activity', `<h2 class="activity-title">Activity</h2>${state.activity.length === 0
+      ? '<p class="empty">Nothing has happened yet. Activity appears here as agents and people use the board.</p>'
+      : state.activity.map((event) => `<button class="event${state.fresh.has(event.id) ? ' fresh' : ''}" ${event.threadId ? `data-thread="${event.threadId}"` : ''}><span>${esc(event.summary)}</span><span data-at="${event.at}">${ago(event.at)}</span></button>`).join('')}`);
+    return;
+  }
+
+  paint('activity', '');
+  const task = thread.task;
+  const kind = stateOf(thread);
+  const mine = task?.claimedBy === state.me;
+  const actions = kind === 'ready' ? '<button class="btn primary" data-action="claim">Claim</button>'
+    : kind === 'claimed' || kind === 'question'
+      ? `${mine ? '<button class="btn primary" data-action="complete">Complete</button>' : ''}<button class="btn" data-action="release" title="Return this task to the pool">Release</button>`
+      : '';
+  const sub = kind === 'claimed' || kind === 'question'
+    ? `<small><span data-until="${task.leaseExpiresAt}">${left(task.leaseExpiresAt)}</span> on the lease${task.progress?.percent === undefined ? '' : ` · ${task.progress.percent}%`}</small>`
+    : kind === 'done' && task.completedAt ? `<small><span data-at="${task.completedAt}">${ago(task.completedAt)}</span> ago</small>` : '';
+
+  paint('thread-head', `
+    <h2 class="detail-title">${esc(thread.title)}</h2>
+    <div class="meta">${esc(thread.channel)} · opened by ${esc(thread.createdBy)} · ${esc(thread.id)}</div>
+    ${Object.keys(thread.labels).length ? `<div class="labels">${Object.entries(thread.labels).map(([k, v]) => `<span class="label">${esc(k)}=${esc(v)}</span>`).join('')}</div>` : ''}
+    ${thread.body ? `<p class="body">${esc(thread.body)}</p>` : ''}
+    ${task ? `<div class="status"><div class="status-text">${esc(kind === 'question' ? `${task.claimedBy} is waiting for an answer` : describe(thread))}${sub}</div><div class="actions">${actions}</div></div>` : ''}`);
+
+  // The answer box is its own region, so an incoming update never wipes a half-typed answer.
+  paint('thread-question', kind === 'question' ? `<div class="question" data-question="${task.question.id}">
+      <small>${esc(task.question.askedBy)} asks</small><p>${esc(task.question.text)}</p>
+      <input class="line-input" id="answer" placeholder="Answer" aria-label="Answer" autocomplete="off">
+    </div>` : '');
+
+  const entry = state.messages.get(thread.id);
+  paint('thread-messages', `<div class="messages">${(entry?.list ?? []).map((message) => {
+    const tag = { progress: 'progress', question: 'asked', answer: 'answered', system: '' }[message.kind] ?? '';
+    const percent = message.kind === 'progress' && message.data?.percent !== undefined ? ` · ${message.data.percent}%` : '';
+    return `<div class="message${state.fresh.has(message.id) ? ' fresh' : ''}" data-kind="${message.kind}">
+      <div class="message-head"><span>${esc(message.kind === 'system' ? 'board' : message.author)}${tag ? ` <em>${tag}${percent}</em>` : ''}</span><span data-at="${message.createdAt}">${ago(message.createdAt)}</span></div>
+      <div class="message-text">${esc(message.text)}</div></div>`;
+  }).join('')}</div>`);
+
+  composer.placeholder = mine ? 'Write a message, or the outcome before you complete' : 'Write a message';
+}
+
+// Times tick without re-rendering anything.
+setInterval(() => {
+  for (const node of document.querySelectorAll('[data-until]')) node.textContent = left(node.dataset.until);
+}, 1000);
+setInterval(() => {
+  for (const node of document.querySelectorAll('[data-at]')) node.textContent = ago(node.dataset.at);
+}, 20_000);
+
+// ── Interaction ──────────────────────────────────────────────────────────
+
+document.addEventListener('click', async (event) => {
+  const target = event.target.closest('button');
+  if (!target) return;
+  if (target.dataset.channel !== undefined) {
+    state.channel = target.dataset.channel || null;
+    render();
+  } else if (target.dataset.filter) {
+    state.filter = target.dataset.filter;
+    render();
+  } else if (target.dataset.thread) {
+    openThread(target.dataset.thread === state.threadId && target.classList.contains('row') ? null : target.dataset.thread);
+  } else if (target.id === 'back' || target.id === 'agent-cancel') {
+    openThread(null);
+  } else if (target.id === 'start-agent') {
+    openAgentForm();
+  } else if (target.id === 'agent-submit') {
+    target.disabled = true;
+    target.textContent = 'Starting';
+    const result = await act('agent_start', {
+      name: $('agent-name').value.trim() || undefined,
+      channel: $('agent-channel').value || undefined,
+      instructions: $('agent-instructions').value.trim() || undefined,
+    });
+    target.disabled = false;
+    target.textContent = 'Start agent';
+    if (result) {
+      state.agents = result.agents;
+      $('agent-instructions').value = '';
+      openThread(null);
+    }
+  } else if (target.dataset.stop) {
+    target.disabled = true;
+    await act('agent_stop', { name: target.dataset.stop });
+  } else if (target.dataset.action) {
+    const threadId = state.threadId;
+    const composer = $('composer');
+    target.disabled = true;
+    if (target.dataset.action === 'claim') await act('task_claim', { threadId });
+    if (target.dataset.action === 'release') {
+      const holder = state.threads.get(threadId)?.task?.claimedBy;
+      await act('task_release', { threadId, force: holder !== state.me, reason: holder === state.me ? undefined : `released by ${state.me} from the board` });
+    }
+    if (target.dataset.action === 'complete') {
+      const done = await act('task_complete', { threadId, message: composer.value.trim() || undefined });
+      if (done) composer.value = '';
+    }
+    target.disabled = false;
+  }
+});
+
+function onEnter(id, submit) {
+  document.addEventListener('keydown', async (event) => {
+    if (event.key !== 'Enter' || event.isComposing || event.target.id !== id) return;
+    const input = event.target;
+    const value = input.value.trim();
+    if (!value) return;
+    input.disabled = true;
+    const ok = await submit(value);
+    input.disabled = false;
+    if (ok) input.value = '';
+    if (document.body.contains(input)) input.focus();
+  });
+}
+
+onEnter('new-channel', async (path) => {
+  const result = await act('channel_create', { path: path.replace(/^#/, '').toLowerCase() });
+  if (result) { state.channel = result.channel.path; render(); }
+  return result;
+});
+onEnter('new-thread', async (title) => {
+  const result = await act('thread_create', { channel: state.channel, title });
+  if (result) openThread(result.thread.id);
+  return result;
+});
+onEnter('composer', (text) => act('thread_post', { threadId: state.threadId, text }));
+onEnter('answer', (text) => act('task_answer', { threadId: state.threadId, text }));
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && (state.threadId || state.panel) && !['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName)) openThread(null);
+});
+
+const me = $('me');
+const showMe = () => { me.textContent = `Acting as ${state.me}`; };
+me.addEventListener('click', () => {
+  const input = Object.assign(document.createElement('input'), { className: 'line-input me-input', value: state.me, maxLength: 64 });
+  input.setAttribute('aria-label', 'Your name on the board');
+  me.replaceWith(input);
+  input.select();
+  const commit = () => {
+    state.me = input.value.trim() || state.me;
+    store.set('board.me', state.me);
+    input.replaceWith(me);
+    showMe();
+    painted.clear();
+    render();
+  };
+  input.addEventListener('blur', commit);
+  input.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === 'Escape') input.blur(); });
+});
+showMe();
+
+// ── Start ────────────────────────────────────────────────────────────────
+
+function setLive(status) {
+  const live = $('live');
+  live.dataset.state = status;
+  live.lastElementChild.textContent = { live: 'Live', static: 'Snapshot' }[status] ?? 'Reconnecting';
+}
+
+async function resync() {
+  applySnapshot(await transport.call('board_snapshot', {}));
+  const open = state.threadId;
+  state.messages.clear();
+  render();
+  if (open && state.threads.has(open)) await openThread(open);
+}
+
+if (embedded) document.documentElement.classList.add('embedded');
+let transport;
+try {
+  transport = embedded ? await hostTransport() : httpTransport();
+  if (transport.canCall !== false) await resync();
+} catch (error) {
+  notify(`Could not reach the board: ${error.message}`);
+}
+render();
+if (transport?.canCall === false) setLive('static');
+else transport?.follow(applyEvents, setLive, resync);
+</script>
+</body>
+</html>
