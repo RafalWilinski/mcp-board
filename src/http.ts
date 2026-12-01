@@ -3,15 +3,17 @@
  *
  * It sits before the SDK's handler for the things the SDK does not cover: the
  * `Mcp-Name` header rule for event methods, `subscriptions/listen` requests
- * that ask for task notifications, and deciding which requests may use the
- * tools that exist for the board's own page (see `page.ts`).
+ * that ask for task notifications, deciding which requests may use the tools
+ * that exist for the board's own page (see `page.ts`), and the cancellations
+ * of 2025-era clients (see `waits.ts`).
  */
 import type { McpHttpHandler } from '@modelcontextprotocol/server';
 import { EVENT_METHODS_WITH_NAME } from './events.ts';
 import { PAGE_TOOLS, fromThePage, pageAccess, pageOnlyResponse } from './page.ts';
-import { ErrorCode, META_CLIENT_INFO, jsonRpcError } from './protocol.ts';
+import { ErrorCode, META_CLIENT_INFO, META_PROTOCOL_VERSION, jsonRpcError } from './protocol.ts';
 import { isTaskListen, serveTaskListen } from './tasks.ts';
 import type { TaskStore } from './tasks.ts';
+import type { InlineWaits } from './waits.ts';
 import { wireName } from './wire.ts';
 import type { WireLog } from './wire.ts';
 
@@ -34,6 +36,8 @@ export function extensionHandler(
     wire?: WireLog;
     /** The token this board put in the page it serves. Without one, no request may use the page's tools. */
     pageToken?: string;
+    /** The waits a 2025-era client's cancellation can end. */
+    waits?: InlineWaits;
   } = {},
 ): (request: Request) => Promise<Response> {
   return async (request) => {
@@ -45,6 +49,10 @@ export function extensionHandler(
       return mcp.fetch(request);
     }
     options.onMessage?.(message);
+    // A 2025-era client gives up on a request by saying so, not by closing it. Its message has no envelope.
+    for (const one of (Array.isArray(message) ? message : [message]) as Array<{ method?: unknown; params?: { requestId?: unknown; _meta?: Record<string, unknown> } } | null>) {
+      if (one?.method === 'notifications/cancelled' && one.params?._meta?.[META_PROTOCOL_VERSION] === undefined) options.waits?.cancel(one.params?.requestId);
+    }
     const { id, method, params } = (message ?? {}) as { id?: unknown; method?: unknown; params?: { name?: unknown } };
     const page = options.pageToken !== undefined && fromThePage(request, message, options.pageToken);
 

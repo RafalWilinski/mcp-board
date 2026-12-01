@@ -11,7 +11,7 @@ import type { CallToolResult, ServerContext } from '@modelcontextprotocol/server
 import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from '@modelcontextprotocol/ext-apps/server';
 import * as z from 'zod';
 import type { AgentManager } from './agents.ts';
-import { DEFAULT_LEASE_MS, MAX_LEASE_MS } from './board.ts';
+import { BoardError, DEFAULT_LEASE_MS, MAX_LEASE_MS } from './board.ts';
 import type { Board, BoardEvent, ClaimFilter, ThreadView } from './board.ts';
 import { ACTIVITY_EVENT, boardCatalog, eventData } from './board-events.ts';
 import { registerDebugTools } from './debug.ts';
@@ -20,6 +20,7 @@ import { EXT_EVENTS, EXT_TASKS, SERVER_INFO, declaresExtension, envelopeOf, supp
 import { allowTaskResults, registerTaskMethods } from './tasks.ts';
 import type { TaskStore } from './tasks.ts';
 import { embeddedHtml } from './ui.ts';
+import type { InlineWaits } from './waits.ts';
 import type { WireLog } from './wire.ts';
 
 type Json = Record<string, unknown>;
@@ -55,7 +56,7 @@ const agentField = z
   .min(1)
   .max(64)
   .optional()
-  .describe('Your name on the board, e.g. "codex-1". Use the same name on every call. Defaults to your client name.');
+  .describe('Your name on the board, e.g. "codex-1". Use the same name on every call. Left out, it is your client’s name when the board is told it with the request; a client that does not say has to pass this.');
 const threadIdField = z.string().describe('Thread id, e.g. "thr_3f9a1c20".');
 const labelsField = z.record(z.string(), z.string()).describe('Labels as key/value pairs, e.g. {"kind": "bug"}.');
 const leaseField = z
@@ -160,9 +161,15 @@ export interface BoardServerDeps {
   wire?: WireLog;
   /** Whether the request this server is built for may use the tools that exist for the board's own page. See `page.ts`. */
   page?: boolean;
+  /** Whether that request is from a 2025-era client: one with no envelope, which cancels by notification. See `waits.ts`. */
+  legacy?: boolean;
+  /** The waits such a client's cancellation can end. */
+  waits?: InlineWaits;
+  /** The client's name, when the stdio bridge passed it on for a client that cannot send it with each request. */
+  clientName?: string;
 }
 
-export function createBoardServer({ board, tasks, agents, connect, wire, page = false }: BoardServerDeps): McpServer {
+export function createBoardServer({ board, tasks, agents, connect, wire, page = false, legacy = false, waits, clientName }: BoardServerDeps): McpServer {
   const mcp = new McpServer(SERVER_INFO, {
     instructions: INSTRUCTIONS,
     capabilities: { extensions: { [EXT_TASKS]: {}, [EXT_EVENTS]: {} } },
@@ -173,7 +180,20 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
   registerTaskMethods(mcp, tasks);
   registerEventMethods(mcp, board, boardCatalog);
 
-  const who = (agent: string | undefined, ctx: ServerContext) => agent?.trim() || envelopeOf(ctx).clientName || 'agent';
+  /**
+   * Who is acting: the name given, or else the client's own. A 2026-07-28 client states its name with every request.
+   * A 2025-era client states it once, in a handshake the board does not keep, so only the stdio bridge can pass it on.
+   * With none of these the caller has to say. A stand-in name shared by every such client would make them one agent,
+   * each able to finish the others' tasks.
+   */
+  const who = (agent: string | undefined, ctx: ServerContext) => {
+    const name = agent?.trim() || envelopeOf(ctx).clientName || clientName;
+    if (name) return name;
+    throw new BoardError('invalid', 'Say who you are: pass `agent`, your name on the board, on this call and on every other. This client does not send its name with each request, so the board cannot tell it from any other.');
+  };
+
+  /** The signal that ends a wait held inside this request: the request closing, or a 2025-era client cancelling it. */
+  const held = (ctx: ServerContext) => (legacy && waits ? waits.hold(ctx.mcpReq.id, ctx.mcpReq.signal) : { signal: ctx.mcpReq.signal, release: () => {} });
 
   // ── Channels ───────────────────────────────────────────────────────────
 
@@ -382,7 +402,9 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
       }
 
       const inlineMs = Math.min(waitMs, INLINE_WAIT_CAP_MS);
-      const thread = await Promise.race([wait.promise, sleep(inlineMs, ctx.mcpReq.signal)]);
+      const waiting = held(ctx);
+      const thread = await Promise.race([wait.promise, sleep(inlineMs, waiting.signal)]);
+      waiting.release();
       if (thread) return claimedResult(thread);
       wait.cancel();
       return none(inlineMs);
@@ -526,7 +548,9 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
             if (event.type === 'task.completed' && event.threadId === threadId && event.thread) resolve(event.thread);
           });
         });
-        const finished = await Promise.race([done, sleep(inlineMs, ctx.mcpReq.signal)]);
+        const waiting = held(ctx);
+        const finished = await Promise.race([done, sleep(inlineMs, waiting.signal)]);
+        waiting.release();
         unsubscribe();
         return finished
           ? awaitResult(finished, true)

@@ -76,6 +76,8 @@ let negotiated: string | undefined;
  * session, so they travel with each request: the board offers the tools for its page only to a host that shows it.
  */
 let declared: string[] = [];
+/** That client's name, which it also gave only then. Without it the board could not tell this client from any other of its era. */
+let clientName: string | undefined;
 
 async function forward(message: Json): Promise<void> {
   const { id, method, params } = message;
@@ -92,9 +94,12 @@ async function forward(message: Json): Promise<void> {
     headers['Mcp-Method'] = method;
     if (typeof name === 'string') headers['Mcp-Name'] = name;
   } else {
-    if (method === 'initialize') declared = Object.keys(params?.capabilities?.extensions ?? {});
-    else if (negotiated) headers['MCP-Protocol-Version'] = negotiated;
+    if (method === 'initialize') {
+      declared = Object.keys(params?.capabilities?.extensions ?? {});
+      clientName = typeof params?.clientInfo?.name === 'string' ? params.clientInfo.name : undefined;
+    } else if (negotiated) headers['MCP-Protocol-Version'] = negotiated;
     if (declared.length > 0) headers['Board-Client-Extensions'] = declared.join(', ');
+    if (clientName) headers['Board-Client-Name'] = encodeURIComponent(clientName);
   }
 
   try {

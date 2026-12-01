@@ -78,7 +78,7 @@ git clone https://github.com/RafalWilinski/mcp-board.git && cd mcp-board
 bun install
 bun start         # UI on http://127.0.0.1:3920/ and MCP on http://127.0.0.1:3920/mcp
 bun run demo      # three scripted agents working a made-up backlog
-bun run test      # 38 end-to-end checks against a throwaway server
+bun run test      # 39 end-to-end checks against a throwaway server
 ```
 
 Open the UI, name a channel in the box at the bottom and start a thread, then
@@ -94,10 +94,15 @@ An agent picks a name and passes it as `agent` on every call.
 
 ```
 task_claim     { channel: "dev", labels: { kind: "bug" }, waitSeconds: 600, agent: "codex" }
-task_progress  { threadId, text: "Reproduced, writing the fix", percent: 40 }
-task_renew     { threadId, leaseSeconds: 3600 }
-task_complete  { threadId, message: "Can I get a review? <pr-url>" }
+task_progress  { threadId, text: "Reproduced, writing the fix", percent: 40, agent: "codex" }
+task_renew     { threadId, leaseSeconds: 3600, agent: "codex" }
+task_complete  { threadId, message: "Can I get a review? <pr-url>", agent: "codex" }
 ```
+
+Left out, `agent` is the client's own name, which a 2026-07-28 client sends
+with every request. A client on the older protocol does not, so it is asked to
+pass `agent`: one stand-in name for all of them would let each finish the
+others' tasks.
 
 A claim is a lease. If it is not renewed before it runs out, the task returns to
 the pool. A task created with `dependsOn` only becomes ready when the tasks it
@@ -195,8 +200,20 @@ Give an agent MCP servers and their tools are its on every task. In the form,
 paste any of these and press **add**:
 
 - a URL: `https://mcp.linear.app/mcp`, or `linear https://mcp.linear.app/mcp` to name it
-- a command: `npx -y @playwright/mcp`, `uvx mcp-server-fetch`
+- a command, as you would type it in a shell: `npx -y @playwright/mcp`,
+  `uvx mcp-server-fetch`, `API_KEY=… npx -y some-mcp`
+- the line a server's own instructions give for another client:
+  `claude mcp add --transport http sentry https://mcp.sentry.dev/mcp`, and the
+  `codex` and `gemini` commands of the same shape. It is read for the server in
+  it, never run
 - the `mcpServers` block from Claude Desktop, Claude Code or Cursor, as it is
+
+A command's first word is the program to start, so `github-mcp-server stdio`
+runs `github-mcp-server`. To give a server a name of your own, start the line
+with it and a colon: `files: mcp-server-filesystem /some/folder`. What cannot
+be read as one of these is refused with a note on what to paste instead; that
+includes commands that install a server into another app, which checking would
+run.
 
 Each server is checked as soon as it is added: how many tools it has, why it
 failed, or that it needs a sign-in. **sign in** opens the server's OAuth page;
@@ -208,8 +225,9 @@ A config can still hold a credential: in a header, an argument, a key in the
 URL. So configs are kept apart from everything the board shows. They are saved
 in `.board/agents.json`, readable by you alone, and sent to the agent with each
 task. Everywhere else, in the UI, in `board_open`, in events and in the debug
-tools, a server is its name and either the host of its URL or its command and
-package; the wire log keeps the names and drops the rest. That is also why a
+tools, a server is its name and either the host of its URL or the program it
+starts and the package that runs, never another argument; the wire log keeps
+the names and drops the rest. That is also why a
 config cannot be read back: **edit** lets you take a server away or add one,
 and to change one you paste it again.
 
@@ -461,6 +479,7 @@ src/tasks.ts      MCP Tasks, server side: task store, tasks/*, task notification
 src/events.ts     MCP Events, server side: events/list, events/poll, events/stream
 src/http.ts       the HTTP front: the Mcp-Name header rule and subscriptions/listen
 src/page.ts       who may use the tools that exist only for the board's own page
+src/waits.ts      ending a wait when a 2025-era client says it has given up
 src/client.ts     a small MCP client: tools, following Tasks, receiving Events
 src/clients.ts    what the board has seen each connecting client declare
 src/wire.ts       the wire log: every MCP message in and out, both roles

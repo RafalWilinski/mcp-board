@@ -23,6 +23,12 @@ export const META_CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilit
 export const META_SUBSCRIPTION_ID = 'io.modelcontextprotocol/subscriptionId';
 export const META_SERVER_INFO = 'io.modelcontextprotocol/serverInfo';
 
+/**
+ * A 2025-era client gives its name once, in `initialize`, and the board keeps no session to remember it by. The stdio
+ * bridge, which sees the whole session, repeats the name in this header, URI-encoded.
+ */
+export const CLIENT_NAME_HEADER = 'board-client-name';
+
 export const ErrorCode = {
   MethodNotFound: -32601,
   InvalidParams: -32602,

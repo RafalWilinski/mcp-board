@@ -146,6 +146,15 @@ async function legacy(method: string, params: Json, headers: Record<string, stri
   return JSON.parse(payload) as Json;
 }
 
+/** A notification from such a client. Nothing comes back. */
+async function legacyNotify(method: string, params: Json): Promise<void> {
+  await fetch(URL_MCP, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', method, params }),
+  });
+}
+
 const passed: string[] = [];
 const cleanup: Array<() => void> = [];
 async function check(name: string, run: () => Promise<void>) {
@@ -517,6 +526,10 @@ try {
       await host.close();
       const opened = await client.callTool({ name: 'board_open', arguments: { channel: 'dev' } });
       assert.equal((opened.structuredContent as Json).focusChannel, 'dev');
+      // The bridge passes on the name a 2025-era client gave at the start, so in either era it acts under its own.
+      const made = (await client.callTool({ name: 'channel_create', arguments: { path: `via-bridge-${mode}` } })) as Json;
+      assert.equal(made.isError, undefined);
+      assert.equal(made.structuredContent.channel.createdBy, `smoke-stdio-${mode}`);
       const resource = await client.readResource({ uri: 'ui://board/board.html' });
       assert.equal((resource.contents[0] as Json).mimeType, 'text/html;profile=mcp-app');
       const missing = (await client.callTool({ name: 'thread_read', arguments: { threadId: 'nope' } })) as Json;
@@ -763,6 +776,64 @@ try {
     );
     assert.doesNotMatch(shown, /SECRET/);
     assert.match(shown, /mcp\.exa\.example.*npx some-mcp.*npx supergateway.*docker ghcr\.io\/acme\/acme-mcp-server:latest/);
+
+    // The same holds for what is typed loosely. A key lands in the config, where it belongs, and nowhere that is shown.
+    const read = (paste: string) => {
+      const servers = parseMcpServers(paste);
+      const [name, config] = Object.entries(servers)[0]!;
+      const shownOf = JSON.stringify(summarise(servers));
+      assert.doesNotMatch(shownOf, /SECRET/, paste);
+      return { name, where: summarise(servers)[0]!.where, ...config };
+    };
+    assert.deepEqual(read('API_KEY=SECRET-ENV npx -y some-mcp'), { name: 'some', where: 'npx some-mcp', command: 'npx', args: ['-y', 'some-mcp'], env: { API_KEY: 'SECRET-ENV' } });
+    assert.deepEqual(read('linear=https://mcp.example.com/mcp?token=SECRET-Q'), { name: 'linear', where: 'mcp.example.com', url: 'https://mcp.example.com/mcp?token=SECRET-Q' });
+    assert.deepEqual(read('mcp.example.com/mcp?api_key=SECRET-Q'), { name: 'example', where: 'mcp.example.com', url: 'https://mcp.example.com/mcp?api_key=SECRET-Q' });
+    assert.equal(read('node build/index.js --api-key mcp_SECRET-ARG').where, 'node');
+    assert.equal(read('npx -y --token SECRET-ARG some-server').where, 'npx', 'past a flag it does not know, nothing is taken for the package');
+    assert.deepEqual(read('{"x":{"command":"npx -y some-mcp --api-key SECRET-ARG"}}'), { name: 'x', where: 'npx some-mcp', command: 'npx', args: ['-y', 'some-mcp', '--api-key', 'SECRET-ARG'] });
+    // Nor is a key quoted back in the refusal of an address that cannot be read.
+    for (const bad of ['https://mcp.example.com:99999/mcp?key=SECRET-Q', 'ws://mcp.example.com/mcp?key=SECRET-Q', '{"a":{"url":"https://u:SECRET-P@host.example:99999/mcp"}}']) {
+      assert.throws(() => parseMcpServers(bad), (error: Error) => !error.message.includes('SECRET') && /URL/.test(error.message), bad);
+    }
+
+    // A command is the command that was typed: the first word is the program unless what follows is plainly a server.
+    assert.deepEqual(read('uv run server.py'), { name: 'uv', where: 'uv', command: 'uv', args: ['run', 'server.py'] });
+    assert.deepEqual(read('github-mcp-server stdio'), { name: 'github', where: 'github-mcp-server', command: 'github-mcp-server', args: ['stdio'] });
+    assert.deepEqual(read('mcp-server-filesystem /Users/me/files'), { name: 'filesystem', where: 'mcp-server-filesystem', command: 'mcp-server-filesystem', args: ['/Users/me/files'] });
+    assert.deepEqual(read('pw npx -y @playwright/mcp'), { name: 'pw', where: 'npx @playwright/mcp', command: 'npx', args: ['-y', '@playwright/mcp'] });
+    assert.deepEqual(read('files: my-server /some/folder'), { name: 'files', where: 'my-server', command: 'my-server', args: ['/some/folder'] });
+    assert.deepEqual(read('linear https://mcp.linear.app/mcp'), { name: 'linear', where: 'mcp.linear.app', url: 'https://mcp.linear.app/mcp' });
+    assert.deepEqual(read('localhost:8787/mcp'), { name: 'local-8787', where: 'localhost:8787', url: 'http://localhost:8787/mcp' });
+
+    // A line from another client's instructions is read for the server in it. Run, it would add the server to that client.
+    assert.deepEqual(read('claude mcp add --transport http sentry https://mcp.sentry.dev/mcp'), { name: 'sentry', where: 'mcp.sentry.dev', url: 'https://mcp.sentry.dev/mcp' });
+    assert.deepEqual(read('claude mcp add --transport http api https://api.example.com/mcp --header "Authorization: Bearer SECRET-H"'), {
+      name: 'api', where: 'api.example.com', url: 'https://api.example.com/mcp', headers: { Authorization: 'Bearer SECRET-H' },
+    });
+    assert.deepEqual(read('claude mcp add airtable --env AIRTABLE_API_KEY=SECRET-ENV -- npx -y airtable-mcp-server'), {
+      name: 'airtable', where: 'npx airtable-mcp-server', command: 'npx', args: ['-y', 'airtable-mcp-server'], env: { AIRTABLE_API_KEY: 'SECRET-ENV' },
+    });
+    assert.deepEqual(read('codex mcp add linear --url https://mcp.linear.app/mcp'), { name: 'linear', where: 'mcp.linear.app', url: 'https://mcp.linear.app/mcp' });
+    assert.deepEqual(read('gemini mcp add github npx -y @modelcontextprotocol/server-github'), {
+      name: 'github', where: 'npx @modelcontextprotocol/server-github', command: 'npx', args: ['-y', '@modelcontextprotocol/server-github'],
+    });
+    assert.deepEqual(read('"linear": { "url": "https://mcp.linear.app/mcp" },'), { name: 'linear', where: 'mcp.linear.app', url: 'https://mcp.linear.app/mcp' });
+    assert.deepEqual(Object.keys(parseMcpServers('# mine\nhttps://a.example/mcp\n\n// and\nnpx -y @acme/b-mcp')), ['a', 'b']);
+
+    // What it cannot read it refuses, and says what to paste instead. Nothing here becomes a program to run.
+    const refused: Array<[string, RegExp]> = [
+      ['claude mcp add --client-id abc name https://x.example/mcp', /--client-id option is not one this knows/],
+      ['npx -y @smithery/cli install @acme/server --client claude', /installs a server into another app/],
+      ['code --add-mcp "{}"', /installs a server into another app/],
+      ['pip install foo && python server.py', /strings several together/],
+      ['http://exa mple.com/mcp', /is the URL alone, or a name and the URL/],
+      ['htp://typo.example/mcp', /starts with http:\/\/ or https:\/\//],
+      ['[mcp_servers.context7]\ncommand = "npx"', /TOML config/],
+      ['command = "npx"', /piece of a config file/],
+      ['[{"url":"https://a.example/mcp"}]', /JSON list/],
+      ['FOO=bar', /names no command/],
+    ];
+    for (const [paste, why] of refused) assert.throws(() => parseMcpServers(paste), why, paste);
   });
 
   await check('an agent’s MCP server configs reach the agent and nobody else', async () => {
@@ -911,11 +982,44 @@ try {
   await check('a 2025-era client still gets the tools, with waits handled inline', async () => {
     const init = await legacy('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'old', version: '1' } });
     assert.equal(init.result.protocolVersion, '2025-06-18');
-    const claim = await legacy('tools/call', { name: 'task_claim', arguments: { channel: 'ops-missing' } });
+    const claim = await legacy('tools/call', { name: 'task_claim', arguments: { channel: 'ops-missing', agent: 'old' } });
     assert.equal(claim.result.isError, true);
-    const waited = await legacy('tools/call', { name: 'task_claim', arguments: { channel: 'dev', labels: { kind: 'none' }, waitSeconds: 1 } });
+    const waited = await legacy('tools/call', { name: 'task_claim', arguments: { channel: 'dev', labels: { kind: 'none' }, waitSeconds: 1, agent: 'old' } });
     assert.equal(waited.result.structuredContent.claimed, false);
     assert.equal('resultType' in waited.result, false);
+
+    // It gives its name once, in a handshake the board does not keep. So to act it has to say who it is: one stand-in
+    // name for every such client would make them a single agent, each able to finish the others' tasks.
+    const nameless = await legacy('tools/call', { name: 'task_claim', arguments: { channel: 'dev', labels: { kind: 'none' } } });
+    assert.equal(nameless.result.isError, true);
+    assert.match(nameless.result.content[0].text, /Say who you are: pass `agent`/);
+    assert.equal((await legacy('tools/call', { name: 'thread_list', arguments: {} })).result.isError, undefined, 'reading needs no name');
+  });
+
+  await check('a 2025-era client that gives up on a wait is not handed the next task', async () => {
+    await tool('channel_create', { path: 'gone' });
+    // It leaves the request open and says it has given up in a notification that carries only the request's id.
+    const id = nextId++;
+    const started = Date.now();
+    const waiting = fetch(URL_MCP, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'task_claim', arguments: { channel: 'gone', waitSeconds: 30, agent: 'gave-up' } } }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await legacyNotify('notifications/cancelled', { requestId: id, reason: 'Request timed out' });
+    const text = await (await waiting).text();
+    const answer = JSON.parse(text.startsWith('{') ? text : text.split('\n').find((line) => line.startsWith('data: '))!.slice(6));
+    assert.equal(answer.result.structuredContent.claimed, false, 'the wait ends with “nothing yet”');
+    assert.ok(Date.now() - started < 5_000, 'and ends now, not after its 30 seconds');
+
+    const { thread } = (await tool('thread_create', { channel: 'gone', title: 'Arrives after the client gave up' })).structuredContent;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await tool('thread_read', { threadId: thread.id })).structuredContent.thread.task.state, 'open', 'the task is still there for someone who is listening');
+    // A cancellation that names no wait, or is not a request id at all, is harmless.
+    await legacyNotify('notifications/cancelled', { requestId: 987_654_321 });
+    await legacyNotify('notifications/cancelled', { requestId: { not: 'an id' } });
+    assert.equal((await tool('task_claim', { channel: 'gone', agent: 'listening' })).structuredContent.claimed, true);
   });
 
   await check('the board says how to reach it and what each client declared', async () => {

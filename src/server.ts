@@ -22,9 +22,10 @@ import { openEventStreams } from './events.ts';
 import { extensionHandler } from './http.ts';
 import { createBoardServer } from './mcp.ts';
 import { mayUsePageTools } from './page.ts';
-import { SERVER_INFO } from './protocol.ts';
+import { CLIENT_NAME_HEADER, SERVER_INFO } from './protocol.ts';
 import { TaskStore } from './tasks.ts';
 import { publicFile, standaloneHtml } from './ui.ts';
+import { InlineWaits } from './waits.ts';
 import { WireLog } from './wire.ts';
 
 const host = process.env.HOST ?? '127.0.0.1';
@@ -39,6 +40,7 @@ const bridgeData: Record<string, string> =
 
 const board = new Board({ file: dataFile === 'memory' ? undefined : dataFile });
 const tasks = new TaskStore();
+const waits = new InlineWaits();
 /** Every MCP message in and out, for the UI's wire log. Set BOARD_WIRE=off to keep none. */
 const wire = process.env.BOARD_WIRE === 'off' ? undefined : new WireLog();
 const loopback = ['127.0.0.1', 'localhost', '::1'].includes(host);
@@ -74,11 +76,29 @@ const connect = () => {
 /** Put in the page this board serves, and asked for back by the tools that exist only for that page. New with every start. */
 const pageToken = randomBytes(24).toString('base64url');
 
-const mcp = createMcpHandler((ctx) => createBoardServer({ board, tasks, agents, connect, wire, page: mayUsePageTools(ctx) }), {
-  onerror: (error) => console.error('[mcp]', error.message),
-});
+/** The name the stdio bridge passes on for a 2025-era client, which cannot give it with each request itself. */
+function relayedName(request: Request | undefined): string | undefined {
+  try {
+    return decodeURIComponent(request?.headers.get(CLIENT_NAME_HEADER) ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 64) || undefined;
+  } catch {
+    return undefined;
+  }
+}
 
-const handleMcp = extensionHandler(mcp, tasks, { onMessage: (message) => clients.note(message), serverInfo: SERVER_INFO, wire, pageToken });
+const mcp = createMcpHandler(
+  (ctx) =>
+    createBoardServer({
+      board, tasks, agents, connect, wire, waits,
+      page: mayUsePageTools(ctx),
+      legacy: ctx.era === 'legacy',
+      clientName: relayedName(ctx.requestInfo),
+    }),
+  {
+    onerror: (error) => console.error('[mcp]', error.message),
+  },
+);
+
+const handleMcp = extensionHandler(mcp, tasks, { onMessage: (message) => clients.note(message), serverInfo: SERVER_INFO, wire, pageToken, waits });
 
 const server = Bun.serve({
   hostname: host,
