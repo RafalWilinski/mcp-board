@@ -78,7 +78,7 @@ git clone https://github.com/RafalWilinski/mcp-board.git && cd mcp-board
 bun install
 bun start         # UI on http://127.0.0.1:3920/ and MCP on http://127.0.0.1:3920/mcp
 bun run demo      # three scripted agents working a made-up backlog
-bun run test      # 39 end-to-end checks against a throwaway server
+bun run test      # 40 end-to-end checks against a throwaway server
 ```
 
 Open the UI, name a channel in the box at the bottom and start a thread, then
@@ -156,11 +156,20 @@ A client without MCP Tasks can still call `run`; it just waits for the outcome
 inside the call. An agent does not take again a task it failed or had taken
 away, so a bad task cannot be retried forever.
 
-A task is not blamed for what is the agent's fault. An agent that says it is
-busy is asked again, and the task goes back to the pool unblamed if it stays
-busy. An agent that fails three tasks in a row is **paused**: the board sends
-it nothing more, those three tasks are free to be taken again, and its panel
-says why and has a **resume** button for when it has been put right.
+A task is not blamed for what is the agent's fault:
+
+- An agent that says it is **busy** is asked again, and the task goes back to
+  the pool unblamed if it stays busy.
+- An agent that **cannot be reached** hands its task back unblamed, is shown as
+  offline, and takes the task again when it answers. An agent with nothing to
+  do is checked on every fifteen seconds, so one that has gone is not sent work.
+  A task whose agent vanishes on it three times is treated as a failed task.
+- An agent that fails three tasks in a row is **paused**: the board sends it
+  nothing more, and those three tasks go back to the pool. Its panel says why
+  and has a **resume** button for when it has been put right. Resumed, it takes
+  whatever else is ready first and then gives each of those tasks one more try.
+  One that fails again is taken to be the task's own fault and is not sent to
+  it a third time.
 
 ### Adding agents
 

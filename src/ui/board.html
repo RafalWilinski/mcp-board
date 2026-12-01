@@ -1607,7 +1607,7 @@ function renderAgent() {
       : detail.state === 'paused' ? 'paused: the board sends it no tasks'
         : detail.state === 'offline' ? 'not answering' : 'stopping';
   const what = current?.statusMessage
-    ?? (detail.state === 'paused' ? `${info.paused}${/[.!?]$/.test(info.paused) ? '' : '.'} Those tasks are back in the pool. Put right what is wrong with the agent, then resume it.`
+    ?? (detail.state === 'paused' ? `${info.paused}${/[.!?]$/.test(info.paused) ? '' : '.'} Those tasks are back in the pool. Put right what is wrong with the agent, then resume it: it takes other work first, and gives a task it failed one more try.`
       : detail.state === 'offline' ? 'The board tries it again every five seconds and sends it nothing until it answers.' : '');
   const small = current
     ? `<small>${current.taskId ? `MCP task ${esc(current.taskId)} · ${esc(current.status ?? '')} · ` : 'calling run · '}running for <span data-at="${current.startedAt}">${ago(current.startedAt)}</span></small>`

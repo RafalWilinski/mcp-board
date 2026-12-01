@@ -904,7 +904,7 @@ try {
     stubborn.kill();
   });
 
-  await check('an agent that fails several tasks in a row is paused, and the tasks are not held against it', async () => {
+  await check('an agent that fails several tasks in a row is paused, and resumed it gets past them', async () => {
     await tool('channel_create', { path: 'broken' });
     const cursor = (await tool('board_snapshot')).structuredContent.cursor;
     // The tasks first: they are handed out oldest first, so the three that fail come before the one that would not.
@@ -921,14 +921,72 @@ try {
     assert.ok((await boardEvents(cursor)).some((e: Json) => e.type === 'agent.paused'));
     const detail = (await tool('agent_detail', { name: 'flaky' })).structuredContent;
     assert.equal(detail.state, 'paused');
-    assert.deepEqual(detail.avoids, [], 'once it is put right it may take them');
+    assert.deepEqual(detail.avoids, [], 'the failures are put down to the agent, not to the tasks');
+    assert.deepEqual([...detail.retries].sort(), [...failing].sort(), 'so it is to be sent each of them once more');
     await new Promise((resolve) => setTimeout(resolve, 300));
     const ready = (await tool('thread_list', { channel: 'broken', state: 'ready' })).structuredContent.threads.map((t: Json) => t.id);
     assert.deepEqual(ready.sort(), [...failing, fine.id].sort(), 'it is sent nothing more, so the rest of the queue is not failed too');
 
     const resumed = (await tool('agent_resume', { name: 'flaky', agent: 'rafal' })).structuredContent;
     assert.equal(resumed.agent.paused, undefined);
+
+    // Resumed, it takes the work behind those tasks first. It used to be sent the same three again, fail them, and
+    // be paused with that work never reached.
+    await until('the task behind them to be done', async () => (await tool('thread_read', { threadId: fine.id })).structuredContent.thread.task.state === 'done');
+    // Then each of the three once more. They fail again, which this time is taken to be the tasks' doing.
+    const again = await until('the agent to be paused again', async () => {
+      const agent = (await tool('board_snapshot')).structuredContent.agents.find((a: Json) => a.name === 'flaky');
+      return agent?.paused ? agent : undefined;
+    });
+    assert.match(again.paused, /It failed 3 tasks in a row\. They had all failed before, so it will not be sent them again\./);
+    const second = (await tool('agent_detail', { name: 'flaky' })).structuredContent;
+    assert.deepEqual([...second.avoids].sort(), [...failing].sort());
+    assert.deepEqual(second.retries, []);
+    assert.deepEqual([second.counts.completed, second.counts.failed], [1, 6], 'two goes at each, and no more');
+
+    // So another resume does not go round again.
+    await tool('agent_resume', { name: 'flaky', agent: 'rafal' });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const third = (await tool('agent_detail', { name: 'flaky' })).structuredContent;
+    assert.deepEqual([third.state, third.counts.failed], ['waiting for a task', 6]);
     await tool('agent_stop', { name: 'flaky', agent: 'rafal' });
+  });
+
+  await check('an agent that cannot be reached is handed its task again when it is back', async () => {
+    await tool('channel_create', { path: 'outage' });
+    const port = String(PORT + 2_000);
+    const start = async () => {
+      const child = spawn(process.execPath, ['agents/echo-agent.ts'], { env: { ...process.env, PORT: port, AGENT_NAME: 'wanderer', ECHO_STEP_MS: '40' }, stdio: ['ignore', 'pipe', 'inherit'] });
+      cleanup.push(() => child.kill());
+      await new Promise<void>((resolve) => child.stdout.on('data', (chunk: Buffer) => chunk.toString().includes('AGENT_URL') && resolve()));
+      return child;
+    };
+    const first = await start();
+    await tool('agent_connect', { url: `http://127.0.0.1:${port}/mcp`, name: 'wanderer', channel: 'outage', agent: 'rafal' });
+    // It goes away with nothing to do. The board has not noticed when the next task arrives, and claims it for the agent.
+    first.kill('SIGKILL');
+    await new Promise((resolve) => first.once('exit', resolve));
+    const { thread } = (await tool('thread_create', { channel: 'outage', title: 'Posted while the agent was away' })).structuredContent;
+    const away = await until('the agent to be seen as offline', async () => {
+      const detail = (await tool('agent_detail', { name: 'wanderer' })).structuredContent;
+      return detail.state === 'offline' ? detail : undefined;
+    });
+    assert.deepEqual(away.avoids, [], 'being away is not held against the task');
+    assert.deepEqual([away.counts.failed, away.history[0].outcome], [0, 'released']);
+    const waiting = (await tool('thread_read', { threadId: thread.id })).structuredContent;
+    assert.equal(waiting.thread.task.state, 'open');
+    assert.match(waiting.messages.at(-1).text, /wanderer could not be reached, so this is back in the pool/);
+
+    // Back at the same address, it is found again within a few seconds and takes the task it was first offered.
+    await start();
+    let done: Json | undefined;
+    for (let attempt = 0; attempt < 300 && !done; attempt++) {
+      const current = (await tool('thread_read', { threadId: thread.id })).structuredContent.thread;
+      if (current.task.state === 'done') done = current;
+      else await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(done?.task.completedBy, 'wanderer');
+    await tool('agent_stop', { name: 'wanderer', agent: 'rafal' });
   });
 
   await check('the board starts a Pi agent as a process, and stops it', async () => {

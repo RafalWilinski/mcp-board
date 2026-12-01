@@ -123,6 +123,8 @@ export interface AgentDetail {
   counts: { runs: number; completed: number; released: number; failed: number };
   /** Tasks it failed or had taken away, which it will not be sent again. */
   avoids: string[];
+  /** Tasks it failed before it was paused, which it will be sent once more, after everything else. */
+  retries: string[];
   /** Its verdicts on the tasks still open, newest first: which fit what it takes and which do not. */
   verdicts: Array<{ threadId: string; title: string; fits: boolean; reason?: string; at: string }>;
   /** Why it could not judge tasks the last time it tried, if it could not. */
@@ -149,6 +151,8 @@ type SavedAgent = Omit<AgentInfo, 'mcpServers'> & {
   lastHeardAt?: string;
   /** Tasks it failed or had taken away. Forgetting them would send the same failing task again after every reload. */
   avoid?: string[];
+  /** Tasks it failed before it was paused: see `Entry.retry`. */
+  retry?: string[];
   /** Its verdicts on tasks, so a reload does not ask about them all again. */
   verdicts?: Array<[string, Verdict]>;
 };
@@ -190,6 +194,15 @@ interface Entry {
   avoid: Set<string>;
   /** The tasks it has failed in a row. Enough of them and the fault is taken to be the agent's: it is paused. */
   failing: string[];
+  /**
+   * Tasks from a streak that paused it. Their failure was put down to the agent, so it gets each of them once more,
+   * but after everything else that is ready: the work behind them must not wait on tasks that may fail again.
+   */
+  retry: Set<string>;
+  /** Tasks on that second go. One that fails again has failed for the task's own reasons, and is not sent a third time. */
+  retried: Set<string>;
+  /** How many times the agent could not be reached while it held each task. */
+  lost: Map<string, number>;
   /** Its verdicts on tasks, for what it takes now. Cleared when that changes. */
   verdicts: Map<string, Verdict>;
   matchError?: string;
@@ -214,6 +227,14 @@ const BUSY_WAITS_MS = [300, 700, 1_500, 3_000, 4_500];
 const BUSY_PAUSE_MS = 15_000;
 /** This many failed tasks in a row and the agent is paused. */
 const FAILURES_BEFORE_PAUSE = 3;
+/**
+ * How many times a task goes back to the pool unblamed because its agent could not be reached. An agent that is
+ * away says nothing about the task. A task its agent vanishes on every time is another matter: past this it counts
+ * as a failure like any other, or a task that crashes the agent would be sent to it for ever.
+ */
+const UNREACHABLE_RETRIES = 2;
+/** How often an agent with nothing to do is checked on, so that one that has gone is shown as gone and is not sent a task. */
+const IDLE_CHECK_MS = 15_000;
 const LEASE_MS = 5 * 60_000;
 const OUTCOME_LIMIT = 6_000;
 const RUN_TOOL = 'run';
@@ -442,6 +463,7 @@ export class AgentManager {
       history: entry.history.map((run) => ({ ...run })),
       counts: { ...entry.counts },
       avoids: [...entry.avoid],
+      retries: [...entry.retry],
       verdicts: [...entry.verdicts]
         .flatMap(([threadId, verdict]) => {
           let thread: ThreadView;
@@ -469,7 +491,7 @@ export class AgentManager {
   ): AgentInfo {
     const info: AgentInfo = { ...described, mcpServers: publicServers(servers) };
     const entry: Entry = {
-      info, servers, child, log, pid: child?.pid ?? pid, stop: new AbortController(), avoid: new Set(), failing: [], verdicts: new Map(),
+      info, servers, child, log, pid: child?.pid ?? pid, stop: new AbortController(), avoid: new Set(), failing: [], retry: new Set(), retried: new Set(), lost: new Map(), verdicts: new Map(),
       wake: new AbortController(), history: [], counts: { runs: 0, completed: 0, released: 0, failed: 0 },
     };
     this.agents.set(info.name, entry);
@@ -586,19 +608,27 @@ export class AgentManager {
         }
       }
       let thread: ThreadView | undefined;
-      const wait = board.waitForClaim(
-        { channel: info.channel, exclude: entry.avoid, accept: choosy ? (id) => entry.verdicts.get(id)?.fits === true : undefined },
-        info.name,
-        LEASE_MS,
-      );
+      const accept = choosy ? (id: string) => entry.verdicts.get(id)?.fits === true : undefined;
+      // The tasks it is to try once more wait until nothing else is ready for it.
+      const later = [...entry.avoid, ...entry.retry];
+      const other = entry.retry.size > 0 && board.listReady({ channel: info.channel, exclude: later, accept }).length > 0;
+      const wait = board.waitForClaim({ channel: info.channel, exclude: other ? later : entry.avoid, accept }, info.name, LEASE_MS);
       // A choosy agent also wakes for a task it has not judged yet; any agent wakes when its settings change.
       const fresh = choosy ? this.untilUnjudged(entry) : undefined;
-      await Promise.race([wait.promise.then((claimed) => (thread = claimed)), stopped, aborted(entry.wake.signal), ...(fresh ? [fresh.promise] : [])]);
+      // And every so often with nothing to do, to see that the agent is still there.
+      const beat = new AbortController();
+      let quiet = false;
+      const idle = pause(IDLE_CHECK_MS, AbortSignal.any([stop.signal, beat.signal])).then(() => void (quiet = !beat.signal.aborted));
+      await Promise.race([wait.promise.then((claimed) => (thread = claimed)), stopped, aborted(entry.wake.signal), idle, ...(fresh ? [fresh.promise] : [])]);
+      beat.abort();
       wait.cancel();
       fresh?.cancel();
       // A claim that landed at the same moment as another wake-up is still ours to work.
       await new Promise((resolve) => setTimeout(resolve, 0));
-      if (!thread) continue;
+      if (!thread) {
+        if (quiet && !stop.signal.aborted && !(await this.reachable(info.url))) this.setOnline(entry, false);
+        continue;
+      }
       if (stop.signal.aborted) this.release(thread.id, info.name, 'The agent was removed.');
       else if ((await this.work(entry, client, thread)) === 'busy') {
         // It could not take the task it was offered. Offering it the next one at once would end the same way.
@@ -612,6 +642,7 @@ export class AgentManager {
     const { board } = this.options;
     const { info } = entry;
     const threadId = thread.id;
+    if (entry.retry.delete(threadId)) entry.retried.add(threadId);
     const run = new AbortController();
     entry.run = run;
     entry.current = { threadId, title: thread.title, startedAt: new Date().toISOString() };
@@ -740,9 +771,18 @@ export class AgentManager {
         end('failed', error.message);
         this.release(threadId, info.name, `${info.name} could not finish: ${error.message}`);
       } else {
-        // No answer at all: the agent is unreachable.
-        end('failed', `stopped answering: ${(error as Error).message}`);
-        this.release(threadId, info.name, `${info.name} stopped answering.`);
+        // No answer at all: the agent cannot be reached. That is not the task's doing, so it goes back to the pool
+        // unblamed and the agent may take it when it is back. See UNREACHABLE_RETRIES for where that stops.
+        const times = (entry.lost.get(threadId) ?? 0) + 1;
+        entry.lost.set(threadId, times);
+        if (times <= UNREACHABLE_RETRIES) {
+          handedBack = true;
+          end('released', `the agent could not be reached: ${(error as Error).message}`);
+          this.release(threadId, info.name, `${info.name} could not be reached, so this is back in the pool.`);
+        } else {
+          end('failed', `stopped answering ${times} times on this task: ${(error as Error).message}`);
+          this.release(threadId, info.name, `${info.name} stopped answering on this task ${times} times, so it will not be sent it again.`);
+        }
         this.setOnline(entry, false);
       }
     } finally {
@@ -756,7 +796,12 @@ export class AgentManager {
       if (entry.current) entry.history.unshift({ ...entry.current, endedAt: new Date().toISOString(), outcome, reason });
       entry.history.length = Math.min(entry.history.length, HISTORY_KEPT);
       entry.current = undefined;
-      if (outcome === 'completed') entry.failing = [];
+      if (outcome !== 'failed') entry.retried.delete(threadId);
+      if (outcome === 'completed') {
+        entry.failing = [];
+        entry.retried.clear();
+        entry.lost.delete(threadId);
+      }
       if (outcome === 'failed') {
         entry.failing.push(threadId);
         if (entry.failing.length >= FAILURES_BEFORE_PAUSE) this.suspend(entry, reason);
@@ -770,14 +815,23 @@ export class AgentManager {
    * Stops sending tasks to an agent that keeps failing them. One failed task may be the task's fault; several
    * in a row are the agent's (no model, no login, a provider that is down), and sending it the rest of the
    * queue would only fail those too. So the tasks of the streak are not held against it either: once it is
-   * put right and resumed, it may take them.
+   * put right and resumed, it is sent each of them once more.
+   *
+   * Once more, and last. Resumed, it takes whatever else is ready first, so the work behind a task that fails
+   * for its own reasons is not kept waiting, and a task that fails on that second go is not sent a third time.
    */
   private suspend(entry: Entry, reason?: string): void {
     if (this.agents.get(entry.info.name) !== entry || entry.stop.signal.aborted) return;
     const count = entry.failing.length;
-    for (const id of entry.failing) entry.avoid.delete(id);
+    const again = entry.failing.filter((id) => entry.retried.has(id));
+    for (const id of entry.failing) {
+      if (entry.retried.delete(id)) continue; // its second failure: it stays among the tasks to avoid
+      entry.avoid.delete(id);
+      entry.retry.add(id);
+    }
     entry.failing = [];
-    entry.info.paused = `It failed ${count} tasks in a row.${reason ? ` The last one: ${reason}` : ''}`;
+    const before = again.length === 0 ? '' : again.length === count ? ' They had all failed before, so it will not be sent them again.' : ` ${again.length} of them had failed before, and it will not be sent ${again.length === 1 ? 'that one' : 'those'} again.`;
+    entry.info.paused = `It failed ${count} tasks in a row.${before}${reason ? ` The last one: ${reason}` : ''}`;
     this.announce('agent.paused', 'board', entry, `Agent ${entry.info.name} was paused after failing ${count} tasks in a row`);
   }
 
@@ -861,6 +915,23 @@ export class AgentManager {
   // ── Helpers ────────────────────────────────────────────────────────────
 
   /** Asks a server who it is, and checks that it is an agent. */
+  /**
+   * Whether anything answers at an agent's address. Any HTTP answer will do. It asks nothing of the agent and is
+   * not an MCP message, so it stays out of the wire log, which a check this frequent would otherwise fill.
+   */
+  private async reachable(url: string): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(3_000) });
+        void response.body?.cancel();
+        return true;
+      } catch {
+        // Asked once more before it is called gone: one missed answer is not an outage.
+      }
+    }
+    return false;
+  }
+
   private async probe(url: string): Promise<{ name: string; streams: boolean; matches: boolean }> {
     const client = new McpClient(url, 'mcp-board', {}, this.tap(new URL(url).host));
     const signal = AbortSignal.timeout(5_000);
@@ -946,6 +1017,7 @@ export class AgentManager {
         counts: entry.counts,
         lastHeardAt: entry.lastHeardAt,
         avoid: [...entry.avoid],
+        retry: [...entry.retry],
         verdicts: [...entry.verdicts].slice(-VERDICTS_KEPT),
       }));
     try {
@@ -973,7 +1045,7 @@ export class AgentManager {
     } catch {
       return;
     }
-    for (const { pid, log, history, counts, lastHeardAt, avoid, verdicts, servers, mcpServers: legacy, ...info } of saved) {
+    for (const { pid, log, history, counts, lastHeardAt, avoid, retry, verdicts, servers, mcpServers: legacy, ...info } of saved) {
       if (typeof info.url !== 'string' || this.agents.has(info.name)) continue;
       const adopted = info.kind === 'pi' && typeof pid === 'number' && alive(pid);
       if (info.kind !== 'mcp' && !adopted) continue;
@@ -991,6 +1063,7 @@ export class AgentManager {
       if (counts) entry.counts = { ...entry.counts, ...counts };
       entry.lastHeardAt = lastHeardAt;
       if (Array.isArray(avoid)) for (const id of avoid) entry.avoid.add(id);
+      if (Array.isArray(retry)) for (const id of retry) entry.retry.add(id);
       if (Array.isArray(verdicts)) for (const [id, verdict] of verdicts) entry.verdicts.set(id, verdict);
     }
     this.save();
