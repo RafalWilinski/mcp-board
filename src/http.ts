@@ -1,0 +1,72 @@
+/**
+ * The HTTP front of an MCP server that speaks the Tasks and Events extensions.
+ *
+ * It sits before the SDK's handler for the two things the SDK does not cover:
+ * the `Mcp-Name` header rule for event methods, and `subscriptions/listen`
+ * requests that ask for task notifications.
+ */
+import type { McpHttpHandler } from '@modelcontextprotocol/server';
+import { EVENT_METHODS_WITH_NAME } from './events.ts';
+import { ErrorCode, META_CLIENT_INFO, jsonRpcError } from './protocol.ts';
+import { isTaskListen, serveTaskListen } from './tasks.ts';
+import type { TaskStore } from './tasks.ts';
+import { wireName } from './wire.ts';
+import type { WireLog } from './wire.ts';
+
+/** Tools the wire log does not record: reading the log must not write to it, and the agent panel polls. */
+const UNLOGGED_TOOLS = new Set(['board_wire', 'debug_wire', 'agent_detail']);
+
+/** Who sent a message, from its envelope. A 2025-era client only says so once, in `initialize`. */
+function sender(params: unknown): string {
+  const read = (info: unknown) => (typeof info === 'object' && info !== null && typeof (info as { name?: unknown }).name === 'string' ? (info as { name: string }).name : undefined);
+  const p = (params ?? {}) as { _meta?: Record<string, unknown>; clientInfo?: unknown };
+  return read(p._meta?.[META_CLIENT_INFO]) ?? read(p.clientInfo) ?? 'client';
+}
+
+export function extensionHandler(
+  mcp: McpHttpHandler,
+  tasks: TaskStore,
+  options: { onMessage?: (message: unknown) => void; serverInfo?: Record<string, unknown>; wire?: WireLog } = {},
+): (request: Request) => Promise<Response> {
+  return async (request) => {
+    if (request.method !== 'POST') return mcp.fetch(request);
+    let message: unknown;
+    try {
+      message = await request.clone().json();
+    } catch {
+      return mcp.fetch(request);
+    }
+    options.onMessage?.(message);
+    const { id, method, params } = (message ?? {}) as { id?: unknown; method?: unknown; params?: { name?: unknown } };
+
+    const answer = async (): Promise<Response> => {
+      if (typeof method === 'string' && EVENT_METHODS_WITH_NAME.has(method) && typeof params?.name === 'string') {
+        const header = request.headers.get('mcp-name');
+        if (header !== params.name) {
+          return jsonRpcError(
+            id,
+            ErrorCode.HeaderMismatch,
+            `Bad Request: the Mcp-Name header must equal params.name ("${params.name}")`,
+            { mismatch: { header: header ?? '(missing)', body: params.name } },
+            400,
+          );
+        }
+      }
+      if (isTaskListen(message)) return serveTaskListen(message, tasks, request.signal, options.serverInfo);
+      return mcp.fetch(request);
+    };
+
+    const wire = options.wire;
+    if (!wire || typeof method !== 'string' || (method === 'tools/call' && UNLOGGED_TOOLS.has(String(params?.name)))) return answer();
+    const sent = {
+      peer: sender(params),
+      role: 'server' as const,
+      method,
+      name: wireName(params),
+      id: typeof id === 'string' || typeof id === 'number' ? id : undefined,
+      started: Date.now(),
+    };
+    wire.record({ dir: 'in', role: 'server', peer: sent.peer, kind: id === undefined ? 'notification' : 'request', method, name: sent.name, id: sent.id, message });
+    return wire.tap(await answer(), sent);
+  };
+}

@@ -12,7 +12,7 @@ import { dirname } from 'node:path';
 
 export type Labels = Record<string, string>;
 export type TaskState = 'open' | 'claimed' | 'done';
-export type MessageKind = 'post' | 'progress' | 'question' | 'answer' | 'system';
+export type MessageKind = 'post' | 'progress' | 'activity' | 'question' | 'answer' | 'system';
 
 export interface Channel {
   path: string;
@@ -77,12 +77,18 @@ export const BOARD_EVENT_TYPES = [
   'task.claimed',
   'task.renewed',
   'task.progress',
+  'task.activity',
   'task.question',
   'task.answered',
   'task.completed',
   'task.released',
   'agent.started',
   'agent.stopped',
+  'agent.updated',
+  'agent.paused',
+  'agent.resumed',
+  'agent.offline',
+  'agent.online',
 ] as const;
 export type BoardEventType = (typeof BOARD_EVENT_TYPES)[number];
 
@@ -107,6 +113,10 @@ export interface ClaimFilter {
   /** Matches the channel and everything nested under it. */
   channel?: string;
   labels?: Labels;
+  /** Thread ids to pass over, e.g. tasks this claimer has already failed. Read at the moment of each match. */
+  exclude?: Iterable<string>;
+  /** Only threads this says yes to, e.g. the tasks an agent judged to fit it. Asked at the moment of each match. */
+  accept?: (threadId: string) => boolean;
 }
 
 export type BoardErrorCode = 'not_found' | 'conflict' | 'invalid';
@@ -152,7 +162,12 @@ interface PersistedState {
   channels: Channel[];
   threads: Thread[];
   messages: Message[];
+  /** The newest events, without the copies of threads and messages they carried. Absent in files from older versions. */
+  events?: BoardEvent[];
 }
+
+/** How many events survive a restart, so the board's history can still be read after it reloads. */
+const PERSISTED_EVENTS = 1_000;
 
 export interface BoardOptions {
   /** JSON file to load from and save to. Omit to keep the board in memory. */
@@ -356,14 +371,18 @@ export class Board {
   }
 
   /**
-   * Queues a claim that is granted as soon as a matching task becomes ready.
-   * Waiters are served first come, first served. Call `cancel` to leave the queue.
+   * Claims a matching task as soon as one is ready: at once if one already is,
+   * otherwise when one becomes ready. Waiters are served first come, first
+   * served. Call `cancel` to leave the queue.
    */
   waitForClaim(filter: ClaimFilter, actor: string, leaseMs?: number): { promise: Promise<ThreadView>; cancel: () => void } {
     let waiter!: Waiter;
     const promise = new Promise<ThreadView>((resolve) => {
       waiter = { filter, actor, leaseMs: clampLease(leaseMs), resolve };
-      this.waiters.push(waiter);
+      // A task that became ready while this claimer was busy is not announced again, so look before queueing.
+      const ready = this.findReady(filter);
+      if (ready) resolve(this.assign(ready, actor, waiter.leaseMs));
+      else this.waiters.push(waiter);
     });
     return {
       promise,
@@ -407,6 +426,25 @@ export class Board {
       message,
       detail: { percent: bounded },
       summary: `${actor}: ${body}${bounded === undefined ? '' : ` (${bounded}%)`}`,
+    });
+    return this.view(thread);
+  }
+
+  /** A line in the task's working log: a tool the claimer used, or something it said along the way. */
+  activity(threadId: string, actor: string, text: string, data?: unknown): ThreadView {
+    const thread = this.mustThread(threadId);
+    this.mustHold(thread, actor);
+    const body = text.trim();
+    if (!body) return this.view(thread);
+    const message = this.append(thread, actor, 'activity', body.slice(0, 600), data);
+    this.emit({
+      type: 'task.activity',
+      actor,
+      channel: thread.channel,
+      threadId,
+      thread: this.view(thread),
+      message,
+      summary: `${actor}: ${body.slice(0, 120)}`,
     });
     return this.view(thread);
   }
@@ -569,7 +607,21 @@ export class Board {
       .filter((t) => !filter.threadId || t.id === filter.threadId)
       .filter((t) => !filter.channel || channelContains(filter.channel, t.channel))
       .filter((t) => !filter.labels || hasLabels(t, filter.labels))
+      .filter((t) => !filter.exclude || ![...filter.exclude].includes(t.id))
+      .filter((t) => !filter.accept || filter.accept(t.id))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+  }
+
+  /** Every ready task that matches, oldest first, without claiming any. */
+  listReady(filter: ClaimFilter): ThreadView[] {
+    return [...this.threads.values()]
+      .filter((t) => this.readyIds.has(t.id))
+      .filter((t) => !filter.channel || channelContains(filter.channel, t.channel))
+      .filter((t) => !filter.labels || hasLabels(t, filter.labels))
+      .filter((t) => !filter.exclude || ![...filter.exclude].includes(t.id))
+      .filter((t) => !filter.accept || filter.accept(t.id))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((t) => this.view(t));
   }
 
   private assign(thread: Thread, actor: string, leaseMs: number): ThreadView {
@@ -711,6 +763,7 @@ export class Board {
       this.messages.set(thread.id, []);
     }
     for (const message of state.messages) this.messages.get(message.threadId)?.push(message);
+    this.log = (state.events ?? []).filter((event) => event.seq <= this.seq).slice(-EVENT_LOG_LIMIT);
   }
 
   private scheduleSave(): void {
@@ -729,6 +782,8 @@ export class Board {
       channels: [...this.channels.values()],
       threads: [...this.threads.values()],
       messages: [...this.messages.values()].flat(),
+      // The thread and message an event carried are already saved above, as they are now.
+      events: this.log.slice(-PERSISTED_EVENTS).map(({ thread, message, channelRecord, ...event }) => event),
     };
     try {
       mkdirSync(dirname(this.file), { recursive: true });

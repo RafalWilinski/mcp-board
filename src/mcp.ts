@@ -13,11 +13,14 @@ import * as z from 'zod';
 import type { AgentManager } from './agents.ts';
 import { DEFAULT_LEASE_MS, MAX_LEASE_MS } from './board.ts';
 import type { Board, BoardEvent, ClaimFilter, ThreadView } from './board.ts';
-import { ACTIVITY_EVENT, eventData, registerEventMethods } from './events.ts';
+import { ACTIVITY_EVENT, boardCatalog, eventData } from './board-events.ts';
+import { registerDebugTools } from './debug.ts';
+import { registerEventMethods } from './events.ts';
 import { EXT_EVENTS, EXT_TASKS, SERVER_INFO, declaresExtension, envelopeOf, supportsFormElicitation } from './protocol.ts';
 import { allowTaskResults, registerTaskMethods } from './tasks.ts';
 import type { TaskStore } from './tasks.ts';
 import { embeddedHtml } from './ui.ts';
+import type { WireLog } from './wire.ts';
 
 type Json = Record<string, unknown>;
 
@@ -43,7 +46,9 @@ Delegating: thread_create a task, then task_await it to follow its progress and 
 
 task_claim (with waitSeconds) and task_await are long-running. Clients that support MCP Tasks get a task handle back immediately; others wait inside the call for up to ${INLINE_WAIT_CAP_MS / 1000} seconds.
 
-To react to board activity without polling tools, use MCP Events: events/list shows the event types, events/poll and events/stream deliver them, filtered by channel or thread.`;
+To react to board activity without polling tools, use MCP Events: events/list shows the event types, events/poll and events/stream deliver them, filtered by channel or thread.
+
+When something does not happen as expected, look before guessing: debug_activity is the board's own log (claims, releases and their reasons, questions, completions), debug_agent shows what each agent is doing and how its runs ended, and debug_wire shows the raw MCP messages the board received and sent.`;
 
 const agentField = z
   .string()
@@ -114,7 +119,7 @@ function awaitResult(thread: ThreadView, settled: boolean, note?: string): CallT
   return ok(text, { settled, thread });
 }
 
-function snapshot(board: Board, agents: AgentManager | undefined, focusChannel?: string): Json {
+function snapshot(board: Board, agents: AgentManager | undefined, connect: (() => Json) | undefined, focusChannel?: string): Json {
   return {
     channels: board.listChannels(),
     threads: board.listThreads(),
@@ -122,6 +127,7 @@ function snapshot(board: Board, agents: AgentManager | undefined, focusChannel?:
     recent: board.recentEvents(40).map(activityOccurrence),
     agents: agents?.list() ?? [],
     canStartAgents: agents?.enabled ?? false,
+    ...(connect ? { connect: connect() } : {}),
     ...(focusChannel ? { focusChannel } : {}),
   };
 }
@@ -148,9 +154,13 @@ export interface BoardServerDeps {
   tasks: TaskStore;
   /** Present when this board can start worker agents itself. */
   agents?: AgentManager;
+  /** How to reach this board from outside, and which clients have. Shown by the UI's Connect dialog. */
+  connect?: () => Json;
+  /** Every MCP message in and out of the board. Shown by the UI's wire log. */
+  wire?: WireLog;
 }
 
-export function createBoardServer({ board, tasks, agents }: BoardServerDeps): McpServer {
+export function createBoardServer({ board, tasks, agents, connect, wire }: BoardServerDeps): McpServer {
   const mcp = new McpServer(SERVER_INFO, {
     instructions: INSTRUCTIONS,
     capabilities: { extensions: { [EXT_TASKS]: {}, [EXT_EVENTS]: {} } },
@@ -159,7 +169,7 @@ export function createBoardServer({ board, tasks, agents }: BoardServerDeps): Mc
   allowTaskResults(mcp);
   mcp.server.registerCapabilities({ tools: { listChanged: false }, resources: { listChanged: false } });
   registerTaskMethods(mcp, tasks);
-  registerEventMethods(mcp, board);
+  registerEventMethods(mcp, board, boardCatalog);
 
   const who = (agent: string | undefined, ctx: ServerContext) => agent?.trim() || envelopeOf(ctx).clientName || 'agent';
 
@@ -319,6 +329,7 @@ export function createBoardServer({ board, tasks, agents }: BoardServerDeps): Mc
         channel: z.string().optional().describe('Take a task from this channel or the channels nested under it.'),
         labels: labelsField.optional().describe('Only tasks that carry all of these labels.'),
         threadId: threadIdField.optional().describe('Claim this specific task instead of the next ready one.'),
+        exclude: z.array(threadIdField).max(200).optional().describe('Tasks to pass over, e.g. ones you have already tried and failed.'),
         waitSeconds: z
           .number()
           .nonnegative()
@@ -331,7 +342,7 @@ export function createBoardServer({ board, tasks, agents }: BoardServerDeps): Mc
     },
     async (args, ctx) => {
       const actor = who(args.agent, ctx);
-      const filter: ClaimFilter = { threadId: args.threadId, channel: args.channel, labels: args.labels };
+      const filter: ClaimFilter = { threadId: args.threadId, channel: args.channel, labels: args.labels, exclude: args.exclude };
       const leaseMs = args.leaseSeconds === undefined ? undefined : args.leaseSeconds * 1000;
       const claimed = board.claim(filter, actor, leaseMs);
       if (claimed) return claimedResult(claimed);
@@ -609,7 +620,7 @@ export function createBoardServer({ board, tasks, agents }: BoardServerDeps): Mc
         `${channels.length} channels, ${threads.length} threads, ${threads.filter((t) => t.ready).length} ready, ${threads.filter((t) => t.task?.state === 'claimed').length} claimed.`,
         ...active.slice(0, 25).map(threadLine),
       ].join('\n');
-      return ok(text, snapshot(board, agents, args.channel));
+      return ok(text, snapshot(board, agents, connect, args.channel));
     },
   );
 
@@ -623,7 +634,7 @@ export function createBoardServer({ board, tasks, agents }: BoardServerDeps): Mc
       annotations: { readOnlyHint: true },
       _meta: { ui: { visibility: ['app'] } },
     },
-    async () => ok('Board snapshot.', snapshot(board, agents)),
+    async () => ok('Board snapshot.', snapshot(board, agents, connect)),
   );
 
   registerAppTool(
@@ -661,18 +672,64 @@ export function createBoardServer({ board, tasks, agents }: BoardServerDeps): Mc
     },
   );
 
+  registerDebugTools(mcp, { board, agents, wire });
+
+  if (wire) {
+    registerAppTool(
+      mcp,
+      'board_wire',
+      {
+        title: 'Read the wire log',
+        description:
+          'Used by the board UI to show the wire log: every MCP message the board has received or sent. Without a cursor it returns the most recent messages; with one it waits for newer ones. Calls to this tool are not logged.',
+        inputSchema: z.object({
+          cursor: z.string().regex(/^\d{1,15}$/).nullable().optional(),
+          timeoutSeconds: z.number().positive().max(25).optional(),
+        }),
+        annotations: { readOnlyHint: true },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async (args, ctx) => {
+        if (args.cursor === null || args.cursor === undefined) {
+          const page = wire.recent();
+          return ok(`${page.entries.length} messages.`, { ...page, cursor: String(page.cursor) });
+        }
+        const after = Math.min(Number(args.cursor), wire.cursor);
+        if (wire.cursor <= after) {
+          await wire.wait((args.timeoutSeconds ?? 20) * 1000, ctx.mcpReq.signal);
+          // Messages come in bursts: a request, its result, the notifications it caused. Let them travel together.
+          await sleep(60, ctx.mcpReq.signal);
+        }
+        const page = wire.after(after);
+        return ok(`${page.entries.length} messages.`, { ...page, cursor: String(page.cursor), truncated: page.truncated || Number(args.cursor) > wire.cursor });
+      },
+    );
+  }
+
   if (agents) {
+    const takesField = z
+      .string()
+      .max(2_000)
+      .optional()
+      .describe('The work this agent is meant to take, in plain language, e.g. “frontend and CSS bugs, nothing in the API”. The agent judges each ready task against it and is handed only those that fit. Empty: anything ready in its channel.');
+    const mcpServersField = z
+      .union([z.string(), z.record(z.string(), z.unknown())])
+      .optional()
+      .describe('MCP servers whose tools the agent gets on every task: an `mcpServers` object as Claude Desktop or Cursor use, or text with that JSON, or one URL or command per line.');
+
     registerAppTool(
       mcp,
       'agent_start',
       {
         title: 'Start a Pi agent',
         description:
-          'Used by the board UI to start a Pi worker on this machine. The worker claims ready tasks and does them, running shell commands in the workspace without asking.',
+          'Used by the board UI to start a Pi agent on this machine and dispatch ready tasks to it. Pi runs shell commands in the workspace without asking.',
         inputSchema: z.object({
           name: z.string().max(32).optional().describe('The agent’s name on the board. Defaults to pi, pi-2, …'),
           channel: z.string().optional().describe('Only take tasks from this channel and those nested under it.'),
-          instructions: z.string().max(4_000).optional().describe('Extra instructions added to the agent’s prompt.'),
+          instructions: z.string().max(4_000).optional().describe('Standing instructions sent to the agent with every task.'),
+          takes: takesField,
+          mcpServers: mcpServersField,
           agent: agentField,
         }),
         _meta: { ui: { visibility: ['app'] } },
@@ -685,10 +742,130 @@ export function createBoardServer({ board, tasks, agents }: BoardServerDeps): Mc
 
     registerAppTool(
       mcp,
+      'agent_connect',
+      {
+        title: 'Connect an agent',
+        description:
+          'Used by the board UI to connect an agent that is an MCP server with a `run` tool. The board then claims ready tasks for it, calls `run`, and mirrors the run onto the thread.',
+        inputSchema: z.object({
+          url: z.string().describe('The agent’s MCP endpoint, e.g. http://127.0.0.1:4010/mcp.'),
+          name: z.string().max(32).optional().describe('The agent’s name on the board. Defaults to the name the server gives itself.'),
+          channel: z.string().optional().describe('Only take tasks from this channel and those nested under it.'),
+          instructions: z.string().max(4_000).optional().describe('Standing instructions sent to the agent with every task.'),
+          takes: takesField,
+          mcpServers: mcpServersField,
+          agent: agentField,
+        }),
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async (args, ctx) => {
+        const connected = await agents.connect(args, who(args.agent, ctx));
+        return ok(`Connected ${connected.name}.`, { agent: connected, agents: agents.list() });
+      },
+    );
+
+    registerAppTool(
+      mcp,
+      'agent_detail',
+      {
+        title: 'One agent in full',
+        description:
+          'Used by the board UI’s agent panel: what an agent is, what it is doing, the runs it has done, the tail of its output if this board started it, and the last messages the board exchanged with it.',
+        inputSchema: z.object({ name: z.string(), logLines: z.number().int().positive().max(1000).optional() }),
+        annotations: { readOnlyHint: true },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async (args) => {
+        const detail = agents.detail(args.name, args.logLines);
+        return ok(`${detail.info.name}: ${detail.state}.`, { ...detail, wire: wire?.withPeer(args.name) ?? null });
+      },
+    );
+
+    registerAppTool(
+      mcp,
+      'agent_update',
+      {
+        title: 'Change an agent',
+        description:
+          'Used by the board UI to change an agent’s channel, what it takes, its instructions or its MCP servers. A field left out is kept; an empty one is cleared. The next task uses the new settings. Server configs cannot be read back, so to change some servers and keep the rest use addMcpServers and removeMcpServers; mcpServers replaces them all.',
+        inputSchema: z.object({
+          name: z.string(),
+          channel: z.string().optional().describe('Only take tasks from this channel and those nested under it. Empty: every channel.'),
+          instructions: z.string().max(4_000).optional(),
+          takes: takesField,
+          mcpServers: mcpServersField.describe('Replaces all of the agent’s MCP servers. Same forms as when adding an agent.'),
+          addMcpServers: mcpServersField.describe('MCP servers to add, or to replace those of the same name with. Same forms as mcpServers.'),
+          removeMcpServers: z.array(z.string()).optional().describe('Names of MCP servers to take away.'),
+          agent: agentField,
+        }),
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async (args, ctx) => {
+        const { name, agent, ...settings } = args;
+        const updated = agents.update(name, settings, who(agent, ctx));
+        return ok(`Updated ${updated.name}.`, { agent: updated, agents: agents.list() });
+      },
+    );
+
+    registerAppTool(
+      mcp,
+      'agent_resume',
+      {
+        title: 'Resume a paused agent',
+        description: 'Used by the board UI to let an agent take tasks again after the board paused it for failing several in a row.',
+        inputSchema: z.object({ name: z.string(), agent: agentField }),
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async (args, ctx) => {
+        const resumed = agents.resume(args.name, who(args.agent, ctx));
+        return ok(`Resumed ${resumed.name}.`, { agent: resumed, agents: agents.list() });
+      },
+    );
+
+    registerAppTool(
+      mcp,
+      'agent_mcp_check',
+      {
+        title: 'Check MCP servers',
+        description:
+          'Used by the board UI: reads MCP servers (given, or an agent’s own), connects to each from this machine as a Pi agent would, and says whether it answers, which tools it has, or that it needs a sign-in. Servers that were given come back as read, under mcpServers; an agent’s own configs are never returned.',
+        inputSchema: z.object({ name: z.string().optional().describe('An agent whose servers to check.'), mcpServers: mcpServersField }),
+        annotations: { readOnlyHint: true },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async (args) => {
+        const checked = await agents.checkServers(args);
+        const summary = checked.status.map((server) => `${server.name}: ${server.state}${server.state === 'connected' ? `, ${server.tools.length} tools` : ''}`);
+        return ok(summary.join('\n') || 'No MCP servers.', checked);
+      },
+    );
+
+    registerAppTool(
+      mcp,
+      'agent_mcp_sign_in',
+      {
+        title: 'Sign in to an MCP server',
+        description:
+          'Used by the board UI to sign in to an MCP server that uses OAuth. Answers with the page to open; the sign-in finishes when the browser returns to this machine, and is stored where Pi keeps its MCP sign-ins.',
+        inputSchema: z.object({
+          server: z.string().describe('The server’s name.'),
+          name: z.string().optional().describe('An agent whose server it is.'),
+          mcpServers: mcpServersField,
+        }),
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async (args) => {
+        const started = await agents.signIn(args);
+        return ok(started.authorizationUrl ? `Open ${started.authorizationUrl} to sign in.` : `Signed in to ${args.server}.`, started);
+      },
+    );
+
+    registerAppTool(
+      mcp,
       'agent_stop',
       {
-        title: 'Stop an agent',
-        description: 'Used by the board UI to stop an agent it started. The agent hands back any task it holds.',
+        title: 'Remove an agent',
+        description: 'Used by the board UI to remove an agent. A run in progress is cancelled and its task handed back.',
         inputSchema: z.object({ name: z.string(), agent: agentField }),
         _meta: { ui: { visibility: ['app'] } },
       },

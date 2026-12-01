@@ -284,6 +284,7 @@ export function serveTaskListen(
   message: { id: string | number; params: { notifications: { taskIds: string[] }; _meta?: unknown } },
   store: TaskStore,
   signal?: AbortSignal,
+  serverInfo: Json = SERVER_INFO,
 ): Response {
   const envelope = readEnvelope(message.params._meta);
   if (!declaresExtension(envelope, EXT_TASKS)) {
@@ -299,7 +300,7 @@ export function serveTaskListen(
   return sseResponse((stream) => {
     const open = new Set(honored);
     const finish = () => {
-      stream.send({ id: subscriptionId, result: { resultType: 'complete', _meta: { [META_SUBSCRIPTION_ID]: subscriptionId, [META_SERVER_INFO]: SERVER_INFO } } });
+      stream.send({ id: subscriptionId, result: { resultType: 'complete', _meta: { [META_SUBSCRIPTION_ID]: subscriptionId, [META_SERVER_INFO]: serverInfo } } });
       stream.close();
     };
     const push = (task: DetailedTask) => {

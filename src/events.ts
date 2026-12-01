@@ -1,78 +1,89 @@
 /**
- * MCP Events (extension `io.modelcontextprotocol/events`, SEP-3415).
- *
- * The board's event log is exposed as typed, filterable event streams:
+ * MCP Events (extension `io.modelcontextprotocol/events`, SEP-3415), for any
+ * server that keeps an ordered log.
  *
  *   events/list    what can be subscribed to
  *   events/poll    pull events after a cursor
  *   events/stream  push events over the open response (SSE on Streamable HTTP)
  *
- * Every event type takes the same two optional arguments, `channel` and
- * `threadId`. Cursors are positions in the board's log, so a client that
- * reconnects with its last cursor replays exactly what it missed.
+ * A server supplies a feed (the log) and a catalog (its event types and how a
+ * subscription's arguments filter them). Cursors are positions in the log, so
+ * a client that reconnects with its last cursor replays exactly what it missed.
+ *
+ * The board serves its activity this way, and so does every agent built with
+ * `agents/agent-server.ts`.
  *
  * Webhook delivery (`events/subscribe`) is declined: the spec requires an
- * authenticated principal for it and this server has no authentication.
+ * authenticated principal for it and these servers have no authentication.
  */
 import { ProtocolError } from '@modelcontextprotocol/server';
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
-import { BOARD_EVENT_TYPES, channelContains } from './board.ts';
-import type { Board, BoardEvent } from './board.ts';
 import { ErrorCode, META_SUBSCRIPTION_ID } from './protocol.ts';
 
 type Json = Record<string, unknown>;
 
-/** Every board event, whatever its type. The UI subscribes to this one. */
-export const ACTIVITY_EVENT = 'board.activity';
+export interface EventRecord {
+  seq: number;
+  id: string;
+  timestamp: string;
+}
 
-const DESCRIPTIONS: Record<string, string> = {
-  [ACTIVITY_EVENT]: 'Every board event, in order. `data.type` says which kind it is.',
-  'channel.created': 'A channel was created.',
-  'thread.created': 'A thread (a task or a discussion) was opened.',
-  'thread.labeled': 'Labels on a thread were set or removed.',
-  'message.posted': 'A message was posted in a thread.',
-  'task.ready': 'A task became claimable: it was opened, released, or its last dependency completed.',
-  'task.claimed': 'An agent claimed a task and holds its lease.',
-  'task.renewed': 'The claimer extended its lease.',
-  'task.progress': 'The claimer posted a progress update.',
-  'task.question': 'The claimer is blocked on a question.',
-  'task.answered': 'A pending question was answered.',
-  'task.completed': 'A task was completed.',
-  'task.released': 'A claimed task went back to the pool, by choice or because its lease expired.',
-  'agent.started': 'A worker agent was started from the board. `data.detail.agent` describes it.',
-  'agent.stopped': 'A worker agent started from the board stopped or exited.',
-};
+/** An ordered log that can be read from a position and followed live. */
+export interface EventFeed<E extends EventRecord> {
+  readonly cursor: number;
+  /** Events after `seq`. `truncated` is true when some of them have already left the log. */
+  eventsAfter(seq: number): { events: E[]; truncated: boolean };
+  subscribe(listener: (event: E) => void): () => void;
+}
 
-const INPUT_SCHEMA = {
-  type: 'object',
-  properties: {
-    channel: {
-      type: 'string',
-      description: 'Only events in this channel or the channels nested under it, e.g. "dev".',
-    },
-    threadId: { type: 'string', description: 'Only events about this thread.' },
-  },
-  additionalProperties: false,
-};
+/** What a server offers for subscription. */
+export interface EventCatalog<E extends EventRecord> {
+  types: Array<{ name: string; description: string }>;
+  /** JSON Schema of the subscription arguments. Every argument is a string. */
+  inputSchema: Json & { properties: Record<string, unknown> };
+  /** JSON Schema of an occurrence's `data`. */
+  payloadSchema: Json;
+  /** Whether `event` belongs to a subscription to `name` with these arguments. */
+  matches(name: string, args: Record<string, string>, event: E): boolean;
+  /** The occurrence's `data`. */
+  data(event: E): Json;
+}
 
-const PAYLOAD_SCHEMA = {
-  type: 'object',
-  required: ['type', 'actor', 'channel', 'summary'],
-  properties: {
-    type: { type: 'string', enum: [...BOARD_EVENT_TYPES] },
-    actor: { type: 'string', description: 'Who caused the event. "board" for automatic ones such as lease expiry.' },
-    channel: { type: 'string' },
-    summary: { type: 'string', description: 'One readable line describing the event.' },
-    threadId: { type: 'string' },
-    thread: { type: 'object', description: 'The thread as it is after the event, including its task state.' },
-    message: { type: 'object', description: 'The message this event added to the thread, if any.' },
-    channelRecord: { type: 'object', description: 'The channel, on channel.created.' },
-    detail: { type: 'object', description: 'Type-specific extras, e.g. `percent` on task.progress.' },
-  },
-};
+/** A feed held in memory, for servers whose log is nothing more than this. */
+export class MemoryFeed<E extends EventRecord> implements EventFeed<E> {
+  private log: E[] = [];
+  private seq = 0;
+  private listeners = new Set<(event: E) => void>();
+  private limit: number;
 
-const EVENT_NAMES = [ACTIVITY_EVENT, ...BOARD_EVENT_TYPES];
+  constructor(limit = 2_000) {
+    this.limit = limit;
+  }
+
+  get cursor(): number {
+    return this.seq;
+  }
+
+  append(event: Omit<E, keyof EventRecord>): E {
+    this.seq += 1;
+    const full = { ...event, seq: this.seq, id: `evt_${String(this.seq).padStart(6, '0')}`, timestamp: new Date().toISOString() } as E;
+    this.log.push(full);
+    if (this.log.length > this.limit) this.log.splice(0, this.log.length - this.limit);
+    for (const listener of [...this.listeners]) listener(full);
+    return full;
+  }
+
+  eventsAfter(seq: number): { events: E[]; truncated: boolean } {
+    const oldest = this.log[0]?.seq ?? this.seq + 1;
+    return { events: this.log.filter((event) => event.seq > seq), truncated: seq < oldest - 1 };
+  }
+
+  subscribe(listener: (event: E) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+}
 
 const MAX_STREAMS = 256;
 const DEFAULT_POLL_BATCH = 100;
@@ -86,63 +97,8 @@ export const openEventStreams = () => openStreams;
 
 interface Subscription {
   name: string;
-  channel?: string;
-  threadId?: string;
+  args: Record<string, string>;
   maxAgeMs?: number;
-}
-
-function parseSubscription(params: { name: string; arguments?: unknown; maxAgeMs?: unknown }): Subscription {
-  if (!EVENT_NAMES.includes(params.name as (typeof EVENT_NAMES)[number])) {
-    throw new ProtocolError(ErrorCode.NotFound, `Unknown event: ${params.name}`, { kind: 'event' });
-  }
-  const args = (params.arguments ?? {}) as Json;
-  if (typeof args !== 'object' || args === null || Array.isArray(args)) {
-    throw new ProtocolError(ErrorCode.InvalidParams, '`arguments` must be an object');
-  }
-  for (const [key, value] of Object.entries(args)) {
-    if (key !== 'channel' && key !== 'threadId') {
-      throw new ProtocolError(ErrorCode.InvalidParams, `Unknown argument "${key}". Supported: channel, threadId.`);
-    }
-    if (typeof value !== 'string') throw new ProtocolError(ErrorCode.InvalidParams, `Argument "${key}" must be a string`);
-  }
-  const maxAgeMs = typeof params.maxAgeMs === 'number' && params.maxAgeMs >= 0 ? params.maxAgeMs : undefined;
-  return { name: params.name, channel: args.channel as string | undefined, threadId: args.threadId as string | undefined, maxAgeMs };
-}
-
-function matches(subscription: Subscription, event: BoardEvent): boolean {
-  if (subscription.name !== ACTIVITY_EVENT && subscription.name !== event.type) return false;
-  if (subscription.channel && !channelContains(subscription.channel, event.channel)) return false;
-  if (subscription.threadId && subscription.threadId !== event.threadId) return false;
-  return true;
-}
-
-function freshEnough(subscription: Subscription, event: BoardEvent): boolean {
-  return subscription.maxAgeMs === undefined || Date.now() - Date.parse(event.timestamp) <= subscription.maxAgeMs;
-}
-
-export function eventData(event: BoardEvent): Json {
-  const { seq: _seq, id: _id, timestamp: _timestamp, ...data } = event;
-  return Object.fromEntries(Object.entries(data).filter(([, value]) => value !== undefined));
-}
-
-function occurrence(event: BoardEvent, name: string): Json {
-  return { eventId: event.id, name, timestamp: event.timestamp, data: eventData(event) };
-}
-
-/**
- * Resolves a client cursor to a position in the log.
- * `null` or absent means "start from now". A cursor ahead of the log (for
- * example from before a restart of an in-memory board) cannot be honoured, so
- * it restarts from now and reports the gap as `truncated`.
- */
-function resolveCursor(board: Board, cursor: unknown): { seq: number; fromNow: boolean; truncated: boolean } {
-  if (cursor === null || cursor === undefined) return { seq: board.cursor, fromNow: true, truncated: false };
-  if (typeof cursor !== 'string' || !/^\d{1,15}$/.test(cursor)) {
-    throw new ProtocolError(ErrorCode.InvalidParams, 'Invalid cursor');
-  }
-  const seq = Number(cursor);
-  if (seq > board.cursor) return { seq: board.cursor, fromNow: true, truncated: true };
-  return { seq, fromNow: false, truncated: false };
 }
 
 const SubscriptionParams = {
@@ -156,24 +112,61 @@ const PollParams = z.looseObject({ ...SubscriptionParams, maxEvents: z.number().
 const StreamParams = z.looseObject({ ...SubscriptionParams, heartbeatMs: z.number().positive().optional() });
 const WebhookParams = z.looseObject({ name: z.string() });
 
-export function registerEventMethods(mcp: McpServer, board: Board): void {
+export function registerEventMethods<E extends EventRecord>(mcp: McpServer, feed: EventFeed<E>, catalog: EventCatalog<E>): void {
+  const names = new Set(catalog.types.map((type) => type.name));
+  const allowed = Object.keys(catalog.inputSchema.properties);
+
+  const parse = (params: { name: string; arguments?: unknown; maxAgeMs?: unknown }): Subscription => {
+    if (!names.has(params.name)) throw new ProtocolError(ErrorCode.NotFound, `Unknown event: ${params.name}`, { kind: 'event' });
+    const args = params.arguments ?? {};
+    if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+      throw new ProtocolError(ErrorCode.InvalidParams, '`arguments` must be an object');
+    }
+    for (const [key, value] of Object.entries(args)) {
+      if (!allowed.includes(key)) {
+        throw new ProtocolError(ErrorCode.InvalidParams, `Unknown argument "${key}". Supported: ${allowed.join(', ') || 'none'}.`);
+      }
+      if (typeof value !== 'string') throw new ProtocolError(ErrorCode.InvalidParams, `Argument "${key}" must be a string`);
+    }
+    const maxAgeMs = typeof params.maxAgeMs === 'number' && params.maxAgeMs >= 0 ? params.maxAgeMs : undefined;
+    return { name: params.name, args: args as Record<string, string>, maxAgeMs };
+  };
+  const matches = (subscription: Subscription, event: E) => catalog.matches(subscription.name, subscription.args, event);
+  const freshEnough = (subscription: Subscription, event: E) =>
+    subscription.maxAgeMs === undefined || Date.now() - Date.parse(event.timestamp) <= subscription.maxAgeMs;
+  const occurrence = (event: E, name: string): Json => ({ eventId: event.id, name, timestamp: event.timestamp, data: catalog.data(event) });
+
+  /**
+   * Resolves a client cursor to a position in the log.
+   * `null` or absent means "start from now". A cursor ahead of the log (for
+   * example from before a restart of an in-memory log) cannot be honoured, so
+   * it restarts from now and reports the gap as `truncated`.
+   */
+  const resolveCursor = (cursor: unknown): { seq: number; fromNow: boolean; truncated: boolean } => {
+    if (cursor === null || cursor === undefined) return { seq: feed.cursor, fromNow: true, truncated: false };
+    if (typeof cursor !== 'string' || !/^\d{1,15}$/.test(cursor)) throw new ProtocolError(ErrorCode.InvalidParams, 'Invalid cursor');
+    const seq = Number(cursor);
+    if (seq > feed.cursor) return { seq: feed.cursor, fromNow: true, truncated: true };
+    return { seq, fromNow: false, truncated: false };
+  };
+
   mcp.server.setRequestHandler('events/list', { params: ListParams as unknown as z.ZodType<Json | undefined> }, async () => ({
-    events: EVENT_NAMES.map((name) => ({
-      name,
-      description: DESCRIPTIONS[name],
+    events: catalog.types.map((type) => ({
+      name: type.name,
+      description: type.description,
       delivery: ['poll', 'push'],
-      inputSchema: INPUT_SCHEMA,
-      payloadSchema: PAYLOAD_SCHEMA,
+      inputSchema: catalog.inputSchema,
+      payloadSchema: catalog.payloadSchema,
     })),
   }));
 
   mcp.server.setRequestHandler('events/poll', { params: PollParams }, async (params) => {
-    const subscription = parseSubscription(params);
-    const start = resolveCursor(board, params.cursor);
+    const subscription = parse(params);
+    const start = resolveCursor(params.cursor);
     if (start.fromNow) {
       return { events: [], cursor: String(start.seq), truncated: start.truncated, hasMore: false, nextPollMs: POLL_INTERVAL_MS };
     }
-    const { events, truncated } = board.eventsAfter(start.seq);
+    const { events, truncated } = feed.eventsAfter(start.seq);
     const matching = events.filter((event) => matches(subscription, event) && freshEnough(subscription, event));
     const limit = Math.min(params.maxEvents ?? DEFAULT_POLL_BATCH, MAX_POLL_BATCH);
     const batch = matching.slice(0, limit);
@@ -181,7 +174,7 @@ export function registerEventMethods(mcp: McpServer, board: Board): void {
     return {
       events: batch.map((event) => occurrence(event, subscription.name)),
       // With more to come, stop at the last event returned. Otherwise skip past everything seen, matching or not.
-      cursor: String(hasMore ? batch[batch.length - 1]!.seq : board.cursor),
+      cursor: String(hasMore ? batch[batch.length - 1]!.seq : feed.cursor),
       truncated,
       hasMore,
       nextPollMs: POLL_INTERVAL_MS,
@@ -189,8 +182,8 @@ export function registerEventMethods(mcp: McpServer, board: Board): void {
   });
 
   mcp.server.setRequestHandler('events/stream', { params: StreamParams }, async (params, ctx) => {
-    const subscription = parseSubscription(params);
-    const start = resolveCursor(board, params.cursor);
+    const subscription = parse(params);
+    const start = resolveCursor(params.cursor);
     if (openStreams >= MAX_STREAMS) {
       throw new ProtocolError(ErrorCode.ResourceExhausted, 'Too many open event streams', { limit: 'streams', max: MAX_STREAMS });
     }
@@ -208,19 +201,19 @@ export function registerEventMethods(mcp: McpServer, board: Board): void {
         .then(() => ctx.mcpReq.notify({ method, params: { ...body, _meta: { [META_SUBSCRIPTION_ID]: subscriptionId } } }))
         .catch(() => undefined);
     };
-    const deliver = (event: BoardEvent) => {
+    const deliver = (event: E) => {
       if (!matches(subscription, event)) return;
       send('notifications/events/event', { ...occurrence(event, subscription.name), cursor: String(event.seq) });
     };
 
     // Everything from here to `subscribe` runs in one tick, so no event can fall between replay and live delivery.
-    const replay = start.fromNow ? { events: [], truncated: start.truncated } : board.eventsAfter(start.seq);
+    const replay = start.fromNow ? { events: [], truncated: start.truncated } : feed.eventsAfter(start.seq);
     send('notifications/events/active', { cursor: String(start.seq), truncated: replay.truncated, heartbeatMs });
     for (const event of replay.events) if (freshEnough(subscription, event)) deliver(event);
-    const unsubscribe = board.subscribe(deliver);
+    const unsubscribe = feed.subscribe(deliver);
 
     const heartbeat = setInterval(() => {
-      if (Date.now() - lastSent >= heartbeatMs) send('notifications/events/heartbeat', { cursor: String(board.cursor) });
+      if (Date.now() - lastSent >= heartbeatMs) send('notifications/events/heartbeat', { cursor: String(feed.cursor) });
     }, Math.min(heartbeatMs, 1_000));
 
     openStreams += 1;

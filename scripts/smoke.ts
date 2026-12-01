@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createTaskSessionFromClient, resultFromTaskOutcome } from '@modelcontextprotocol/ext-tasks/client';
+import { McpClient } from '../src/client.ts';
 
 const PORT = 39_000 + Math.floor(Math.random() * 900);
 const URL_MCP = `http://127.0.0.1:${PORT}/mcp`;
@@ -19,7 +20,8 @@ const EVENTS = 'io.modelcontextprotocol/events';
 type Json = Record<string, any>;
 
 const server = spawn(process.execPath, ['src/server.ts'], {
-  env: { ...process.env, PORT: String(PORT), BOARD_DATA: 'memory' },
+  // PI_SKIP_CHECK: a Pi agent started here is never given a task, so the suite needs no Pi login.
+  env: { ...process.env, PORT: String(PORT), BOARD_DATA: 'memory', PI_SKIP_CHECK: '1' },
   stdio: ['ignore', 'pipe', 'inherit'],
 });
 await new Promise<void>((resolve, reject) => {
@@ -118,6 +120,7 @@ function stream(method: string, params: Json, options: Parameters<typeof request
 }
 
 const passed: string[] = [];
+const cleanup: Array<() => void> = [];
 async function check(name: string, run: () => Promise<void>) {
   await run();
   passed.push(name);
@@ -444,29 +447,388 @@ try {
     }
   });
 
-  await check('the board starts a Pi agent with custom instructions, and stops it', async () => {
+  // A scripted agent with no model, served the same way a real one is.
+  const echo = spawn(process.execPath, ['agents/echo-agent.ts'], { env: { ...process.env, PORT: '0', ECHO_STEP_MS: '60' }, stdio: ['ignore', 'pipe', 'inherit'] });
+  cleanup.push(() => echo.kill());
+  const echoUrl = await new Promise<string>((resolve, reject) => {
+    echo.stdout.on('data', (chunk: Buffer) => {
+      const found = chunk.toString().match(/AGENT_URL (\S+)/);
+      if (found) resolve(found[1]!);
+    });
+    echo.on('exit', (code) => reject(new Error(`echo agent exited with ${code}`)));
+  });
+  const boardEvents = async (cursor: string) => (await rpc('events/poll', { name: 'board.activity', cursor })).result.events.map((e: Json) => e.data);
+  const until = async (what: string, ready: () => Promise<unknown>) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const value = await ready();
+      if (value) return value as Json;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`timed out waiting for: ${what}`);
+  };
+
+  await check('an agent is an MCP server whose run is an MCP task with an event stream', async () => {
+    const agent = new McpClient(echoUrl, 'smoke', { elicitation: {} });
+    const discovery = await agent.discover();
+    assert.deepEqual(Object.keys(discovery.capabilities.extensions), [TASKS, EVENTS]);
+    assert.ok((await agent.listTools()).some((t) => t.name === 'run'));
+
+    const states: string[] = [];
+    let taskId = '';
+    const result = await agent.callTool(
+      'run',
+      { task: 'Greet the team ASK', instructions: 'Be brief.' },
+      {
+        onTask: (task) => {
+          taskId = task.taskId;
+          if (states.at(-1) !== task.status) states.push(task.status);
+          const [key, request] = Object.entries(task.inputRequests ?? {})[0] ?? [];
+          if (key && states.filter((s) => s === 'input_required').length === 1 && !task.answered) {
+            assert.equal((request as Json).method, 'elicitation/create');
+            assert.equal((request as Json).params.message, 'Upper or lower case?');
+            void agent.updateTask(taskId, { [key]: { action: 'accept', content: { answer: 'upper' } } });
+          }
+        },
+      },
+    );
+    assert.deepEqual(states, ['working', 'input_required', 'working', 'completed']);
+    assert.equal(result.resultType, 'complete');
+    assert.match(result.content[0].text, /Echo of 4 words: Greet the team ASK\nAnswer used: upper\nInstructions: Be brief\./);
+
+    const { events } = await (async () => {
+      const response = await fetch(echoUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'events/poll', 'mcp-name': 'run.activity' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'events/poll', params: { name: 'run.activity', arguments: { taskId }, cursor: '0', _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientInfo': { name: 'smoke', version: '1' }, 'io.modelcontextprotocol/clientCapabilities': {} } } }),
+      });
+      return ((await response.json()) as Json).result;
+    })();
+    assert.deepEqual(events.map((e: Json) => e.data.kind), ['progress', 'text', 'tool', 'progress', 'progress']);
+    assert.deepEqual([events[2].data.tool, events[0].data.percent], ['bash', 10]);
+
+    // A client without MCP Tasks simply waits for the answer inside the call.
+    const plain = await fetch(echoUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': 'run' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'run', arguments: { task: 'Hello there' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientInfo': { name: 'plain', version: '1' }, 'io.modelcontextprotocol/clientCapabilities': {} } } }),
+    });
+    const inline = ((await plain.json()) as Json).result;
+    assert.equal(inline.resultType, 'complete');
+    assert.equal(inline.structuredContent.outcome, 'Echo of 2 words: Hello there');
+  });
+
+  await check('the board dispatches a task to a connected agent and mirrors its run onto the thread', async () => {
+    await tool('channel_create', { path: 'agents' });
+    const cursor = (await tool('board_snapshot')).structuredContent.cursor;
+    const connected = (await tool('agent_connect', { url: echoUrl, channel: 'agents', instructions: 'Be brief.', agent: 'rafal' })).structuredContent;
+    assert.deepEqual(
+      [connected.agent.name, connected.agent.kind, connected.agent.channel, connected.agent.streams, connected.agent.online],
+      ['echo', 'mcp', 'agents', true, true],
+    );
+    const notAgent = await tool('agent_connect', { url: URL_MCP });
+    assert.match(notAgent.content[0].text, /no `run` tool/);
+
+    const { thread } = (await tool('thread_create', { channel: 'agents', title: 'Summarise the release notes ASK', agent: 'rafal' })).structuredContent;
+    const read = async () => (await tool('thread_read', { threadId: thread.id })).structuredContent;
+    const asking = await until('the agent’s question on the thread', async () => {
+      const current = await read();
+      return current.thread.task.question ? current : undefined;
+    });
+    assert.equal(asking.thread.task.claimedBy, 'echo');
+    assert.equal(asking.thread.task.question.text, 'Upper or lower case?');
+    // The run's events arrived as progress and as lines of the working log.
+    assert.deepEqual(
+      asking.messages.map((m: Json) => [m.kind, m.text]),
+      [
+        ['progress', 'Reading the task'],
+        ['activity', 'Looking at: Summarise the release notes ASK'],
+        ['activity', 'bash echo "Summarise the release notes ASK" | wc -w'],
+        ['question', 'Upper or lower case?'],
+      ],
+    );
+
+    await tool('task_answer', { threadId: thread.id, text: 'lower', agent: 'rafal' });
+    const done = await until('the outcome', async () => {
+      const current = await read();
+      return current.thread.task.state === 'done' ? current : undefined;
+    });
+    assert.equal(done.thread.task.completedBy, 'echo');
+    assert.equal(done.thread.task.outcome, 'Echo of 5 words: Summarise the release notes ASK\nAnswer used: lower\nInstructions: Be brief.');
+    assert.equal(done.thread.task.progress.percent, 90);
+    const types = (await boardEvents(cursor)).map((e: Json) => e.type);
+    for (const type of ['agent.started', 'task.claimed', 'task.activity', 'task.question', 'task.answered', 'task.completed']) {
+      assert.ok(types.includes(type), `missing ${type}`);
+    }
+  });
+
+  await check('a failed run or a task taken away is released, cancelled, and not retried', async () => {
+    const health = async () => (await (await fetch(echoUrl.replace('/mcp', '/healthz'))).json()) as Json;
+    const failing = (await tool('thread_create', { channel: 'agents', title: 'This one will FAIL' })).structuredContent.thread;
+    const released = await until('the failed task back in the pool', async () => {
+      const { thread, messages } = (await tool('thread_read', { threadId: failing.id })).structuredContent;
+      return thread.ready && messages.some((m: Json) => m.kind === 'system') ? { thread, messages } : undefined;
+    });
+    assert.match(released.messages.at(-1).text, /echo failed: the task said FAIL/);
+
+    const slow = (await tool('thread_create', { channel: 'agents', title: 'A SLOW job' })).structuredContent.thread;
+    await until('the agent to be busy', async () => (await health()).busy);
+    await tool('task_release', { threadId: slow.id, force: true, reason: 'taking this back', agent: 'rafal' });
+    await until('the run to be cancelled', async () => !(await health()).busy);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const after = (await tool('thread_list', { channel: 'agents', state: 'ready' })).structuredContent.threads.map((t: Json) => t.id);
+    assert.deepEqual(after.sort(), [failing.id, slow.id].sort(), 'the agent left both tasks alone');
+
+    // A task that becomes ready while the agent is busy is sent to it once it is free.
+    // The first one asks a question, which keeps the agent busy until it is answered.
+    const busy = (await tool('thread_create', { channel: 'agents', title: 'Hold on ASK' })).structuredContent.thread;
+    await until('the agent to ask', async () => (await tool('thread_read', { threadId: busy.id })).structuredContent.thread.task.question);
+    const queued = (await tool('thread_create', { channel: 'agents', title: 'A quick one' })).structuredContent.thread;
+    await tool('task_answer', { threadId: busy.id, text: 'go on', agent: 'rafal' });
+    for (const id of [busy.id, queued.id]) {
+      await until(`${id} to be done`, async () => (await tool('thread_read', { threadId: id })).structuredContent.thread.task.state === 'done');
+    }
+
+    // The agent's panel: its runs, how each ended, and what it will not take again.
+    const detail = (await tool('agent_detail', { name: 'echo' })).structuredContent;
+    assert.equal(detail.state, 'waiting for a task');
+    assert.deepEqual(detail.history.slice(0, 4).map((run: Json) => [run.title, run.outcome]), [
+      ['A quick one', 'completed'],
+      ['Hold on ASK', 'completed'],
+      ['A SLOW job', 'taken away'],
+      ['This one will FAIL', 'failed'],
+    ]);
+    assert.deepEqual(detail.avoids.sort(), [failing.id, slow.id].sort());
+    assert.ok(detail.wire.some((entry: Json) => entry.method === 'tools/call' && entry.name === 'run' && entry.dir === 'out'));
+    assert.equal(detail.process, undefined, 'a connected agent has no process here');
+
+    await tool('agent_stop', { name: 'echo', agent: 'rafal' });
+    assert.deepEqual((await tool('board_snapshot')).structuredContent.agents, []);
+  });
+
+  await check('an agent takes only the tasks that fit what it takes, and gets its MCP servers with each', async () => {
+    await tool('channel_create', { path: 'split' });
+    const connected = (
+      await tool('agent_connect', {
+        url: echoUrl,
+        name: 'docs',
+        channel: 'split',
+        takes: 'release notes and documentation',
+        mcpServers: 'https://mcp.example.com/mcp\nnpx -y @modelcontextprotocol/server-filesystem .',
+        agent: 'rafal',
+      })
+    ).structuredContent;
+    assert.equal(connected.agent.matches, true);
+    assert.deepEqual(connected.agent.mcpServers, [
+      { name: 'example', where: 'mcp.example.com' },
+      { name: 'filesystem', where: 'npx @modelcontextprotocol/server-filesystem' },
+    ]);
+
+    const api = (await tool('thread_create', { channel: 'split', title: 'Fix the login API' })).structuredContent.thread;
+    const notes = (await tool('thread_create', { channel: 'split', title: 'Write release notes for 2.4' })).structuredContent.thread;
+    const read = async (id: string) => (await tool('thread_read', { threadId: id })).structuredContent.thread;
+    const done = await until('the fitting task to be done', async () => ((await read(notes.id)).task.state === 'done' ? read(notes.id) : undefined));
+    assert.match(done.task.outcome, /MCP servers: example, filesystem/);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal((await read(api.id)).ready, true, 'the task that does not fit is left for someone else');
+    const detail = (await tool('agent_detail', { name: 'docs' })).structuredContent;
+    assert.deepEqual(detail.verdicts.map((v: Json) => [v.title, v.fits]), [['Fix the login API', false]]);
+    assert.equal(detail.verdicts[0].reason, 'nothing in common');
+
+    // Servers are added and taken away by name, since their configs cannot be read back to be sent again.
+    const swapped = (await tool('agent_update', { name: 'docs', addMcpServers: 'other http://127.0.0.1:9/mcp', removeMcpServers: ['example'], agent: 'rafal' })).structuredContent;
+    assert.deepEqual(swapped.agent.mcpServers.map((server: Json) => server.name), ['filesystem', 'other']);
+    // Changing what it takes makes it judge again; clearing its servers stops sending them.
+    const updated = (await tool('agent_update', { name: 'docs', takes: 'login bugs', mcpServers: '', agent: 'rafal' })).structuredContent;
+    assert.equal(updated.agent.mcpServers, undefined);
+    const fixed = await until('the other task to be done', async () => ((await read(api.id)).task.state === 'done' ? read(api.id) : undefined));
+    assert.equal(fixed.task.completedBy, 'docs');
+    assert.doesNotMatch(fixed.task.outcome, /MCP servers/);
+    const types = (await boardEvents('0')).map((e: Json) => e.type);
+    assert.ok(types.includes('agent.updated'));
+
+    // Servers are checked from this machine the way a Pi agent connects to them. The board is one.
+    const checked = (await tool('agent_mcp_check', { mcpServers: `board ${URL_MCP}` })).structuredContent;
+    assert.deepEqual([checked.status[0].name, checked.status[0].state], ['board', 'connected']);
+    assert.ok(checked.status[0].tools.includes('thread_create'));
+    const nothing = (await tool('agent_mcp_check', { mcpServers: 'nope http://127.0.0.1:9/mcp' })).structuredContent;
+    assert.equal(nothing.status[0].state, 'failed');
+    const bad = await tool('agent_mcp_check', { mcpServers: '{"x": {"url": 5}}' });
+    assert.equal(bad.isError, true);
+
+    await tool('agent_stop', { name: 'docs', agent: 'rafal' });
+  });
+
+  await check('pasted MCP servers are read, named and summarised without giving a credential away', async () => {
+    const { parseMcpServers, summarise } = await import('../src/mcp-servers.ts');
+    // A server whose own name is `servers` or `mcpServers` looks like the wrapper config files use. Reading it used to never return.
+    assert.deepEqual(parseMcpServers('https://servers.dev/mcp'), { servers: { url: 'https://servers.dev/mcp' } });
+    assert.deepEqual(parseMcpServers('npx @acme/servers'), { servers: { command: 'npx', args: ['@acme/servers'] } });
+    assert.deepEqual(parseMcpServers({ mcpServers: { url: 'https://x.dev/mcp' } }), { mcpServers: { url: 'https://x.dev/mcp' } });
+    assert.deepEqual(parseMcpServers('{"mcpServers":{"a":{"url":"https://a.dev/mcp"}},"globalShortcut":"x"}'), { a: { url: 'https://a.dev/mcp' } });
+    assert.deepEqual(parseMcpServers('{"servers":{"a":{"type":"http","url":"https://a.dev/mcp"}},"inputs":[]}'), { a: { type: 'http', url: 'https://a.dev/mcp' } });
+    assert.throws(() => parseMcpServers('npx -y @acme/mcp-files /a\nnpx -y @acme/mcp-files /b'), /would be named/);
+
+    // What is shown of a server is its host, or its command and package: never a path, a query or another argument.
+    const shown = JSON.stringify(
+      summarise(
+        parseMcpServers(
+          [
+            'https://mcp.exa.example/mcp?apiKey=SECRET-IN-QUERY',
+            'https://mcp.fire.example/SECRET-IN-PATH-0123456789/v2/mcp',
+            'https://user:SECRET-IN-USERINFO@host.example/mcp',
+            'npx -y some-mcp --api-key SECRET-IN-ARGUMENT',
+            'npx -y supergateway --sse https://gw.example/SECRET-IN-URL-ARGUMENT/sse',
+            'docker run -i -e TOKEN=SECRET-IN-ENV-ARGUMENT ghcr.io/acme/acme-mcp-server:latest',
+          ].join('\n'),
+        ),
+      ),
+    );
+    assert.doesNotMatch(shown, /SECRET/);
+    assert.match(shown, /mcp\.exa\.example.*npx some-mcp.*npx supergateway.*docker ghcr\.io\/acme\/acme-mcp-server:latest/);
+  });
+
+  await check('an agent’s MCP server configs reach the agent and nobody else', async () => {
+    await tool('channel_create', { path: 'vault' });
+    const cursor = (await tool('board_snapshot')).structuredContent.cursor;
+    const config = { vault: { url: 'http://127.0.0.1:9/mcp?key=SECRET-QUERY', headers: { Authorization: 'Bearer SECRET-HEADER' } } };
+    const connected = await tool('agent_connect', { url: echoUrl, name: 'keeper', channel: 'vault', mcpServers: config, agent: 'rafal' });
+    assert.deepEqual(connected.structuredContent.agent.mcpServers, [{ name: 'vault', where: '127.0.0.1:9' }]);
+    const { thread } = (await tool('thread_create', { channel: 'vault', title: 'Open the vault' })).structuredContent;
+    const done = await until('the run', async () => {
+      const current = (await tool('thread_read', { threadId: thread.id })).structuredContent.thread;
+      return current.task.state === 'done' ? current : undefined;
+    });
+    assert.match(done.task.outcome, /MCP servers: vault \(1 header\)/, 'the agent got the config whole');
+
+    // A failed check quotes the URL it tried; the key in it is taken out.
+    const checked = await tool('agent_mcp_check', { name: 'keeper' });
+    assert.equal(checked.structuredContent.status[0].state, 'failed');
+    assert.equal(checked.structuredContent.mcpServers, undefined, 'an agent’s own configs are not handed back');
+    await tool('agent_update', { name: 'keeper', addMcpServers: 'second http://127.0.0.1:9/mcp?key=SECRET-ADDED', agent: 'rafal' });
+
+    // Everything a client can read about the board: none of it holds the credentials.
+    const readable = {
+      connected,
+      checked,
+      snapshot: await tool('board_snapshot'),
+      opened: await tool('board_open'),
+      events: await rpc('events/poll', { name: 'board.activity', cursor }),
+      detail: await tool('agent_detail', { name: 'keeper' }),
+      debugAgent: await tool('debug_agent', { name: 'keeper' }),
+      wire: await tool('debug_wire', { full: true, limit: 200 }),
+    };
+    for (const [what, value] of Object.entries(readable)) assert.doesNotMatch(JSON.stringify(value), /SECRET/, `${what} gives a credential away`);
+    // The wire log still shows that servers were sent, by name.
+    const runCall = readable.detail.structuredContent.wire.find((entry: Json) => entry.name === 'run' && entry.dir === 'out');
+    assert.match(JSON.stringify(runCall.message.params.arguments.mcpServers), /"vault":"\(not kept/);
+    await tool('agent_stop', { name: 'keeper', agent: 'rafal' });
+  });
+
+  await check('an agent that says it is busy is asked again, and the task is not held against it', async () => {
+    // This agent takes a second and a half to wind down a cancelled run, and answers "busy" meanwhile.
+    const stubborn = spawn(process.execPath, ['agents/echo-agent.ts'], {
+      env: { ...process.env, PORT: '0', AGENT_NAME: 'stubborn', ECHO_STEP_MS: '40', ECHO_STOP_MS: '1500' },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    cleanup.push(() => stubborn.kill());
+    const url = await new Promise<string>((resolve) => stubborn.stdout.on('data', (chunk: Buffer) => resolve(chunk.toString().match(/AGENT_URL (\S+)/)![1]!)));
+    await tool('channel_create', { path: 'busy' });
+    await tool('agent_connect', { url, channel: 'busy', agent: 'rafal' });
+    const slow = (await tool('thread_create', { channel: 'busy', title: 'A SLOW job' })).structuredContent.thread;
+    await until('the agent to be on it', async () => (await (await fetch(url.replace('/mcp', '/healthz'))).json() as Json).busy);
+    const next = [];
+    for (const title of ['Second in line', 'Third in line']) next.push((await tool('thread_create', { channel: 'busy', title })).structuredContent.thread);
+    await tool('task_release', { threadId: slow.id, force: true, reason: 'taking this back', agent: 'rafal' });
+
+    // The board offers it the next task at once, while it is still stopping. Both must end up done, by it.
+    for (const thread of next) {
+      const done = await until(`${thread.title} to be done`, async () => {
+        const current = (await tool('thread_read', { threadId: thread.id })).structuredContent.thread;
+        return current.task.state === 'done' ? current : undefined;
+      });
+      assert.equal(done.task.completedBy, 'stubborn');
+    }
+    const detail = (await tool('agent_detail', { name: 'stubborn' })).structuredContent;
+    assert.deepEqual(detail.avoids, [slow.id], 'only the task that was taken away is not taken again');
+    assert.deepEqual(detail.history.map((run: Json) => run.outcome), ['completed', 'completed', 'taken away']);
+    await tool('agent_stop', { name: 'stubborn', agent: 'rafal' });
+    stubborn.kill();
+  });
+
+  await check('an agent that fails several tasks in a row is paused, and the tasks are not held against it', async () => {
+    await tool('channel_create', { path: 'broken' });
+    const cursor = (await tool('board_snapshot')).structuredContent.cursor;
+    // The tasks first: they are handed out oldest first, so the three that fail come before the one that would not.
+    const failing = [];
+    for (const title of ['FAIL one', 'FAIL two', 'FAIL three']) failing.push((await tool('thread_create', { channel: 'broken', title })).structuredContent.thread.id);
+    const fine = (await tool('thread_create', { channel: 'broken', title: 'This one would work' })).structuredContent.thread;
+    await tool('agent_connect', { url: echoUrl, name: 'flaky', channel: 'broken', agent: 'rafal' });
+
+    const paused = await until('the agent to be paused', async () => {
+      const agent = (await tool('board_snapshot')).structuredContent.agents.find((a: Json) => a.name === 'flaky');
+      return agent?.paused ? agent : undefined;
+    });
+    assert.match(paused.paused, /It failed 3 tasks in a row\. The last one: echo failed: the task said FAIL/);
+    assert.ok((await boardEvents(cursor)).some((e: Json) => e.type === 'agent.paused'));
+    const detail = (await tool('agent_detail', { name: 'flaky' })).structuredContent;
+    assert.equal(detail.state, 'paused');
+    assert.deepEqual(detail.avoids, [], 'once it is put right it may take them');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const ready = (await tool('thread_list', { channel: 'broken', state: 'ready' })).structuredContent.threads.map((t: Json) => t.id);
+    assert.deepEqual(ready.sort(), [...failing, fine.id].sort(), 'it is sent nothing more, so the rest of the queue is not failed too');
+
+    const resumed = (await tool('agent_resume', { name: 'flaky', agent: 'rafal' })).structuredContent;
+    assert.equal(resumed.agent.paused, undefined);
+    await tool('agent_stop', { name: 'flaky', agent: 'rafal' });
+  });
+
+  await check('the board starts a Pi agent as a process, and stops it', async () => {
     await tool('channel_create', { path: 'quiet' });
     const before = (await tool('board_snapshot')).structuredContent;
     assert.equal(before.canStartAgents, true);
-    assert.deepEqual(before.agents, []);
-    // The agent is pointed at an empty channel, so it waits without ever calling a model.
+    // The agent is pointed at an empty channel, so it is never sent a task and never calls a model.
     const started = (await tool('agent_start', { channel: 'quiet', instructions: 'Reply in German.', agent: 'rafal' })).structuredContent;
-    assert.deepEqual([started.agent.name, started.agent.channel, started.agent.instructions, started.agent.startedBy], ['pi', 'quiet', 'Reply in German.', 'rafal']);
-    assert.deepEqual((await tool('board_snapshot')).structuredContent.agents.map((a: Json) => a.name), ['pi']);
+    assert.deepEqual(
+      [started.agent.name, started.agent.kind, started.agent.channel, started.agent.instructions, started.agent.streams],
+      ['pi', 'pi', 'quiet', 'Reply in German.', true],
+    );
+    assert.match(started.agent.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+    const pi = new McpClient(started.agent.url, 'smoke');
+    assert.ok((await pi.listTools()).some((t) => t.name === 'run'), 'the started agent is itself an MCP server');
     const duplicate = await tool('agent_start', { name: 'pi' });
     assert.equal(duplicate.isError, true);
 
-    const events = async () => (await rpc('events/poll', { name: 'board.activity', cursor: before.cursor })).result.events.map((e: Json) => e.data);
-    assert.match((await events()).find((e: Json) => e.type === 'agent.started').summary, /rafal started agent pi on #quiet/);
-
     await tool('agent_stop', { name: 'pi', agent: 'rafal' });
-    for (let attempt = 0; !(await events()).some((e: Json) => e.type === 'agent.stopped'); attempt++) {
-      assert.ok(attempt < 50, 'the agent did not stop');
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
+    await until('the agent to stop', async () => (await boardEvents(before.cursor)).some((e: Json) => e.type === 'agent.stopped'));
     assert.deepEqual((await tool('board_snapshot')).structuredContent.agents, []);
+
+    // Two starts at the same moment get two names and two processes, not one name shared by two.
+    const pair = await Promise.all([tool('agent_start', { channel: 'quiet' }), tool('agent_start', { channel: 'quiet' })]);
+    const names = pair.map((result) => result.structuredContent.agent.name).sort();
+    assert.deepEqual(names, ['pi', 'pi-2']);
+    assert.notEqual(pair[0]!.structuredContent.agent.url, pair[1]!.structuredContent.agent.url);
+    assert.deepEqual((await tool('board_snapshot')).structuredContent.agents.map((a: Json) => a.name).sort(), names);
+    for (const name of names) await tool('agent_stop', { name, agent: 'rafal' });
+    await until('both to stop', async () => (await tool('board_snapshot')).structuredContent.agents.length === 0);
     const hidden = (await rpc('tools/list')).result.tools.find((t: Json) => t.name === 'agent_start');
-    assert.deepEqual(hidden._meta.ui.visibility, ['app'], 'starting agents is for the UI, not for models');
+    assert.deepEqual(hidden._meta.ui.visibility, ['app'], 'adding agents is for the UI, not for models');
+  });
+
+  await check('a Pi that cannot run is refused when it is started, not one failed task at a time', async () => {
+    // A second board whose Pi is told to use a model that does not exist, and is not excused from checking.
+    const port = PORT + 1_000;
+    const other = spawn(process.execPath, ['src/server.ts'], {
+      env: { ...process.env, PORT: String(port), BOARD_DATA: 'memory', PI_MODEL: 'nope/none', PI_SKIP_CHECK: '' },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    cleanup.push(() => other.kill());
+    await new Promise<void>((resolve) => other.stdout.on('data', (chunk: Buffer) => chunk.toString().includes('MCP') && resolve()));
+    const client = new McpClient(`http://127.0.0.1:${port}/mcp`, 'smoke');
+    const refused = await client.callTool('agent_start', { agent: 'rafal' });
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /The agent did not start\..*Pi has no model "nope\/none"/s);
+    assert.deepEqual((await client.callTool('board_snapshot', {})).structuredContent.agents, []);
+    other.kill();
   });
 
   await check('a 2025-era client still gets the tools, with waits handled inline', async () => {
@@ -489,7 +851,88 @@ try {
     assert.equal('resultType' in waited.result, false);
   });
 
+  await check('the board says how to reach it and what each client declared', async () => {
+    const { connect } = (await tool('board_snapshot')).structuredContent;
+    assert.equal(connect.endpoint, URL_MCP);
+    assert.ok(connect.stdio.args[0].endsWith('stdio.ts'));
+    // The bridge is told which board to forward to, and which data a board it starts should use: this one's, not the defaults.
+    assert.deepEqual(connect.stdio.env, { BOARD_URL: URL_MCP, BOARD_DATA: 'memory' });
+    const seen = (name: string) => connect.clients.find((client: Json) => client.name === name);
+    // This script declared Tasks on some calls and used events/* methods; it never declared MCP Apps.
+    assert.deepEqual(
+      { tasks: seen('smoke').tasks, events: seen('smoke').events, apps: seen('smoke').apps, legacy: seen('smoke').legacy },
+      { tasks: true, events: true, apps: false, legacy: false },
+    );
+    assert.deepEqual({ tasks: seen('old').tasks, legacy: seen('old').legacy, protocol: seen('old').protocol }, { tasks: false, legacy: true, protocol: '2025-06-18' });
+  });
+
+  await check('the wire log holds every message in both directions, and not its own reads', async () => {
+    const before = (await tool('board_wire')).structuredContent;
+    assert.ok(before.entries.length > 50, 'earlier checks left plenty of traffic');
+    await tool('channel_list', { agent: 'wire-check' });
+    const page = (await tool('board_wire', { cursor: before.cursor, timeoutSeconds: 2 })).structuredContent;
+    const [asked, answered] = page.entries.filter((entry: Json) => entry.name === 'channel_list');
+    assert.deepEqual([asked.dir, asked.role, asked.peer, asked.kind, asked.method], ['in', 'server', 'smoke', 'request', 'tools/call']);
+    assert.deepEqual([answered.dir, answered.kind, answered.id], ['out', 'result', asked.id]);
+    assert.equal(asked.message.params.arguments.agent, 'wire-check');
+    assert.equal(typeof answered.ms, 'number');
+    const all = (await tool('board_wire')).structuredContent.entries as Json[];
+    assert.equal(all.some((entry) => entry.name === 'board_wire'), false, 'reading the log does not write to it');
+    // Earlier checks: the board called an agent as a client, and pushed notifications over open streams.
+    assert.ok(all.some((entry) => entry.role === 'client' && entry.dir === 'out' && entry.kind === 'request'));
+    assert.ok(all.some((entry) => entry.role === 'client' && entry.dir === 'in'));
+    // Long text is shortened, so a page of HTML or a whole board does not sit in one log line.
+    assert.ok(JSON.stringify(all).length < 2_000_000);
+  });
+
+  await check('the debugging tools explain what happened, to any client', async () => {
+    const tools = (await rpc('tools/list')).result.tools as Json[];
+    for (const name of ['debug_activity', 'debug_agent', 'debug_wire']) {
+      const found = tools.find((t) => t.name === name);
+      assert.ok(found, `missing ${name}`);
+      assert.equal(found._meta?.ui?.visibility, undefined, `${name} is for models, not only the UI`);
+    }
+    const { thread } = (await tool('thread_create', { channel: 'dev', title: 'Debug me', agent: 'debugger' })).structuredContent;
+    await tool('task_claim', { threadId: thread.id, agent: 'debugger' });
+    await tool('task_release', { threadId: thread.id, reason: 'not mine after all', agent: 'debugger' });
+    const activity = await tool('debug_activity', { threadId: thread.id });
+    assert.equal(activity.structuredContent, undefined, 'debug tools answer in text a model reads');
+    const types = (activity.content[0].text as string).split('\n').filter((line) => line.startsWith('#')).map((line) => line.split(/\s+/)[2]);
+    assert.deepEqual(types, ['thread.created', 'task.ready', 'task.claimed', 'task.released', 'task.ready']);
+    assert.match(activity.content[0].text, /not mine after all/);
+
+    const failing = await tool('task_claim', { channel: 'no-such-channel', agent: 'debugger' });
+    assert.equal(failing.isError, true);
+    const wire = await tool('debug_wire', { errorsOnly: true, search: 'no-such-channel' });
+    assert.match(wire.content[0].text, /board → smoke {2}result \d+ms {2}tools\/call task_claim {2}tool error: No channel "no-such-channel"/);
+    const all = await tool('debug_wire', { limit: 300 });
+    assert.equal(all.content[0].text.includes('debug_wire'), false, 'reading the log does not write to it');
+    const full = (await tool('debug_wire', { name: 'task_release', method: 'tools/call', full: true, limit: 2 })).content[0].text as string;
+    assert.match(full, /smoke → board {2}request {2}tools\/call task_release[\s\S]*"reason": "not mine after all"[\s\S]*board → smoke {2}result \d+ms {2}tools\/call task_release/);
+
+    const agentsNow = await tool('debug_agent', {});
+    assert.match(agentsNow.content[0].text, /No agents are on the board/);
+    const missing = await tool('debug_agent', { name: 'nobody' });
+    assert.equal(missing.isError, true);
+  });
+
+  await check('the page has its icons, preview image and metadata, and the MCP App copy does not', async () => {
+    const page = await (await fetch(URL_MCP.replace('/mcp', '/'))).text();
+    const origin = URL_MCP.replace('/mcp', '');
+    for (const tag of [`<meta property="og:image" content="${origin}/og.png">`, '<meta name="twitter:card" content="summary_large_image">', '<link rel="icon" href="/favicon.svg" type="image/svg+xml">']) {
+      assert.ok(page.includes(tag), `missing ${tag}`);
+    }
+    for (const [path, type] of [['/favicon.ico', 'image/x-icon'], ['/favicon.svg', 'image/svg+xml'], ['/og.png', 'image/png'], ['/apple-touch-icon.png', 'image/png'], ['/site.webmanifest', 'application/manifest+json']]) {
+      const response = await fetch(`${origin}${path}`);
+      assert.equal(response.status, 200, path);
+      assert.equal(response.headers.get('content-type'), type, path);
+    }
+    const app = (await rpc('resources/read', { uri: 'ui://board/board.html' })).result.contents[0].text as string;
+    assert.ok(!app.includes('og:image') && !app.includes('<!--META-->'), 'the embedded page carries no links of its own');
+  });
+
   console.log(`\n${passed.length} checks passed.`);
 } finally {
+  for (const stop of cleanup) stop();
   server.kill();
 }

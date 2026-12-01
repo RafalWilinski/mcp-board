@@ -11,13 +11,16 @@
     "start": "bun src/server.ts",
     "dev": "bun --watch src/server.ts",
     "stdio": "bun src/stdio.ts",
-    "pi": "bun agents/pi-worker.ts",
+    "pi-agent": "bun agents/pi-agent.ts",
+    "echo-agent": "bun agents/echo-agent.ts",
+    "pi-worker": "bun agents/pi-worker.ts",
     "demo": "bun scripts/demo.ts",
     "test": "bun scripts/smoke.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.6.1",
+    "@earendil-works/pi-mcp": "1.6.1",
     "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/core": "2.4.0",
     "@modelcontextprotocol/ext-apps": "2.0.4",

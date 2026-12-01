@@ -12,86 +12,68 @@ import {
   localhostAllowedOrigins,
   originValidationResponse,
 } from '@modelcontextprotocol/server';
-import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { AgentManager } from './agents.ts';
 import { Board } from './board.ts';
-import { EVENT_METHODS_WITH_NAME, openEventStreams } from './events.ts';
+import { ClientLog } from './clients.ts';
+import { openEventStreams } from './events.ts';
+import { extensionHandler } from './http.ts';
 import { createBoardServer } from './mcp.ts';
-import { ErrorCode, META_CLIENT_CAPABILITIES, META_CLIENT_INFO, META_PROTOCOL_VERSION, jsonRpcError } from './protocol.ts';
-import { TaskStore, isTaskListen, serveTaskListen } from './tasks.ts';
-import { standaloneHtml } from './ui.ts';
+import { SERVER_INFO } from './protocol.ts';
+import { TaskStore } from './tasks.ts';
+import { publicFile, standaloneHtml } from './ui.ts';
+import { WireLog } from './wire.ts';
 
 const host = process.env.HOST ?? '127.0.0.1';
 const port = Number(process.env.PORT ?? 3920);
 const dataFile = process.env.BOARD_DATA ?? '.board/state.json';
 
+/** Where the stdio bridge would keep a board it starts itself: the default file, under the project root. */
+const defaultData = join(import.meta.dir, '..', '.board', 'state.json');
+/** Tells the bridge where this board's data is, when that is anywhere else. */
+const bridgeData: Record<string, string> =
+  dataFile === 'memory' ? { BOARD_DATA: 'memory' } : resolve(dataFile) === defaultData ? {} : { BOARD_DATA: resolve(dataFile) };
+
 const board = new Board({ file: dataFile === 'memory' ? undefined : dataFile });
 const tasks = new TaskStore();
+/** Every MCP message in and out, for the UI's wire log. Set BOARD_WIRE=off to keep none. */
+const wire = process.env.BOARD_WIRE === 'off' ? undefined : new WireLog();
 const loopback = ['127.0.0.1', 'localhost', '::1'].includes(host);
 const agents = new AgentManager({
   board,
-  boardUrl: `http://${host.includes(':') ? `[${host}]` : host}:${port}/mcp`,
   root: join(import.meta.dir, '..'),
-  logDir: join(dataFile === 'memory' ? '.board' : dirname(dataFile), 'agents'),
-  // An agent runs shell commands for whoever posts a task, so only a board on loopback may start one.
+  // A board that keeps nothing (tests, demos) logs its agents somewhere of its own, not over a real board's logs.
+  logDir: dataFile === 'memory' ? join(tmpdir(), `mcp-board-${process.pid}`, 'agents') : join(dirname(dataFile), 'agents'),
+  file: dataFile === 'memory' ? undefined : join(dirname(dataFile), 'agents.json'),
+  // Agents act on whatever is posted, and the board sends them its tasks, so only a board on loopback may add one.
   enabled: loopback || process.env.BOARD_ALLOW_AGENT_START === '1',
+  wire,
 });
 
-const mcp = createMcpHandler(() => createBoardServer({ board, tasks, agents }), {
+/** Every client that has connected, with what it declared. Each new one is logged once. */
+const clients = new ClientLog((client) => {
+  const declared = [client.tasks && 'tasks', client.events && 'events', client.apps && 'ui'].filter(Boolean).join(', ') || 'none';
+  console.log(`[mcp] client ${client.name} ${client.version ?? ''} · protocol ${client.protocol} · extensions: ${declared}`);
+});
+const shown = host.includes(':') ? `[${host}]` : host;
+/** What someone needs to point another MCP client at this board. Filled in once the port is known. */
+const connect = () => {
+  const endpoint = `http://${shown}:${server.port}/mcp`;
+  return {
+    endpoint,
+    // The bridge finds the board by BOARD_URL, and starts one there if nothing answers. Without it the bridge
+    // assumes port 3920 and the default data file, which on any other board is a different board.
+    stdio: { command: process.execPath, args: [join(import.meta.dir, 'stdio.ts')], env: { BOARD_URL: endpoint, ...bridgeData } },
+    clients: clients.list(),
+  };
+};
+
+const mcp = createMcpHandler(() => createBoardServer({ board, tasks, agents, connect, wire }), {
   onerror: (error) => console.error('[mcp]', error.message),
 });
 
-type Json = Record<string, unknown>;
-const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
-
-/** Logs each distinct client once: who it is, which protocol revision it speaks, which extensions it declares. */
-const seenClients = new Set<string>();
-function noteClient(message: unknown): void {
-  if (!isObject(message) || !isObject(message.params)) return;
-  const meta = isObject(message.params._meta) ? message.params._meta : {};
-  const legacy = message.method === 'initialize';
-  const info = legacy ? message.params.clientInfo : meta[META_CLIENT_INFO];
-  const version = legacy ? message.params.protocolVersion : meta[META_PROTOCOL_VERSION];
-  const capabilities = legacy ? message.params.capabilities : meta[META_CLIENT_CAPABILITIES];
-  if (!isObject(info) || typeof version !== 'string') return;
-  const extensions = isObject(capabilities) && isObject(capabilities.extensions) ? Object.keys(capabilities.extensions) : [];
-  const line = `${info.name} ${info.version ?? ''} · protocol ${version} · extensions: ${extensions.map((e) => e.split('/').pop()).join(', ') || 'none'}`;
-  if (seenClients.has(line)) return;
-  seenClients.add(line);
-  console.log(`[mcp] client ${line}`);
-}
-
-/**
- * Sits in front of the SDK handler for the two things it does not cover:
- * the `Mcp-Name` header rule for event methods, and `subscriptions/listen`
- * requests that ask for task notifications.
- */
-async function handleMcp(request: Request): Promise<Response> {
-  if (request.method !== 'POST') return mcp.fetch(request);
-  let message: unknown;
-  try {
-    message = await request.clone().json();
-  } catch {
-    return mcp.fetch(request);
-  }
-  noteClient(message);
-  const { id, method, params } = (message ?? {}) as { id?: unknown; method?: unknown; params?: { name?: unknown } };
-
-  if (typeof method === 'string' && EVENT_METHODS_WITH_NAME.has(method) && typeof params?.name === 'string') {
-    const header = request.headers.get('mcp-name');
-    if (header !== params.name) {
-      return jsonRpcError(
-        id,
-        ErrorCode.HeaderMismatch,
-        `Bad Request: the Mcp-Name header must equal params.name ("${params.name}")`,
-        { mismatch: { header: header ?? '(missing)', body: params.name } },
-        400,
-      );
-    }
-  }
-  if (isTaskListen(message)) return serveTaskListen(message, tasks, request.signal);
-  return mcp.fetch(request);
-}
+const handleMcp = extensionHandler(mcp, tasks, { onMessage: (message) => clients.note(message), serverInfo: SERVER_INFO, wire });
 
 const server = Bun.serve({
   hostname: host,
@@ -109,7 +91,11 @@ const server = Bun.serve({
     const path = new URL(request.url).pathname;
     if (path === '/mcp') return handleMcp(request);
     if (request.method === 'GET' && (path === '/' || path === '/index.html')) {
-      return new Response(standaloneHtml(), { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+      return new Response(standaloneHtml(new URL(request.url).origin), { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+    }
+    if (request.method === 'GET') {
+      const file = publicFile(path);
+      if (file) return file;
     }
     if (request.method === 'GET' && path === '/healthz') {
       return Response.json({ ok: true, name: 'runlayer-board', cursor: board.cursor, eventStreams: openEventStreams() });
@@ -122,7 +108,6 @@ const server = Bun.serve({
   },
 });
 
-const shown = host.includes(':') ? `[${host}]` : host;
 console.log('Board is running.');
 console.log(`  UI   http://${shown}:${server.port}/`);
 console.log(`  MCP  http://${shown}:${server.port}/mcp`);
