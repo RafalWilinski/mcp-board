@@ -41,6 +41,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { connect as connectTcp } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { BoardError } from './board.ts';
 import type { Board, BoardEvent, ThreadView } from './board.ts';
@@ -235,6 +236,8 @@ const FAILURES_BEFORE_PAUSE = 3;
 const UNREACHABLE_RETRIES = 2;
 /** How often an agent with nothing to do is checked on, so that one that has gone is shown as gone and is not sent a task. */
 const IDLE_CHECK_MS = 15_000;
+/** How long each answer may take when the board asks whether an agent that went away is back. */
+const PROBE_BACK_MS = 20_000;
 const LEASE_MS = 5 * 60_000;
 const OUTCOME_LIMIT = 6_000;
 const RUN_TOOL = 'run';
@@ -569,7 +572,8 @@ export class AgentManager {
         const adopted = info.kind === 'pi' && !entry.child;
         // Asked at once the first time (it was probably working a moment ago, before the board reloaded), then every five seconds.
         if (entry.tries) await pause(5_000, stop.signal);
-        const probe = await this.probe(info.url).catch(() => undefined);
+        // A slow agent is still an agent: it gets longer to answer than when it is first added.
+        const probe = await this.probe(info.url, PROBE_BACK_MS).catch(() => undefined);
         if (stop.signal.aborted) continue;
         if (probe) {
           info.streams = probe.streams;
@@ -914,29 +918,37 @@ export class AgentManager {
 
   // ── Helpers ────────────────────────────────────────────────────────────
 
-  /** Asks a server who it is, and checks that it is an agent. */
   /**
-   * Whether anything answers at an agent's address. Any HTTP answer will do. It asks nothing of the agent and is
-   * not an MCP message, so it stays out of the wire log, which a check this frequent would otherwise fill.
+   * Whether anything is at an agent's address: whether its port takes a connection. That is all it asks. An agent
+   * that is slow to answer, because it is busy or its machine is loaded, is still there, and waiting for its answer
+   * here would call it gone. It is not an MCP message either, so it stays out of the wire log.
    */
   private async reachable(url: string): Promise<boolean> {
+    const at = new URL(url);
+    const port = Number(at.port) || (at.protocol === 'https:' ? 443 : 80);
+    const host = at.hostname.replace(/^\[|\]$/g, '');
     for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const response = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(3_000) });
-        void response.body?.cancel();
-        return true;
-      } catch {
-        // Asked once more before it is called gone: one missed answer is not an outage.
-      }
+      const connected = await new Promise<boolean>((resolve) => {
+        const socket = connectTcp({ host, port });
+        const done = (ok: boolean) => (socket.destroy(), resolve(ok));
+        socket.setTimeout(5_000, () => done(false));
+        socket.once('connect', () => done(true));
+        socket.once('error', () => done(false));
+      });
+      // Tried once more before it is called gone: one refused connection is not an outage.
+      if (connected) return true;
     }
     return false;
   }
 
-  private async probe(url: string): Promise<{ name: string; streams: boolean; matches: boolean }> {
+  /**
+   * Asks a server who it is, and checks that it is an agent. `answerMs` is how long each of its two answers may take:
+   * short when someone is waiting to add the agent, longer when the board is checking whether an agent is back.
+   */
+  private async probe(url: string, answerMs = 5_000): Promise<{ name: string; streams: boolean; matches: boolean }> {
     const client = new McpClient(url, 'mcp-board', {}, this.tap(new URL(url).host));
-    const signal = AbortSignal.timeout(5_000);
-    const discovery = await client.discover(signal);
-    const tools = await client.listTools(signal);
+    const discovery = await client.discover(AbortSignal.timeout(answerMs));
+    const tools = await client.listTools(AbortSignal.timeout(answerMs));
     if (!tools.some((tool) => tool.name === RUN_TOOL)) {
       throw new Error(`it is an MCP server, but it has no \`${RUN_TOOL}\` tool`);
     }

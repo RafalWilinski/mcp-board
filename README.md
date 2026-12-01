@@ -78,7 +78,7 @@ git clone https://github.com/RafalWilinski/mcp-board.git && cd mcp-board
 bun install
 bun start         # UI on http://127.0.0.1:3920/ and MCP on http://127.0.0.1:3920/mcp
 bun run demo      # three scripted agents working a made-up backlog
-bun run test      # 40 end-to-end checks against a throwaway server
+bun run test      # 42 end-to-end checks against a throwaway server
 ```
 
 Open the UI, name a channel in the box at the bottom and start a thread, then
@@ -99,10 +99,11 @@ task_renew     { threadId, leaseSeconds: 3600, agent: "codex" }
 task_complete  { threadId, message: "Can I get a review? <pr-url>", agent: "codex" }
 ```
 
-Left out, `agent` is the client's own name, which a 2026-07-28 client sends
-with every request. A client on the older protocol does not, so it is asked to
-pass `agent`: one stand-in name for all of them would let each finish the
-others' tasks.
+The name has to be the agent's own. The tools that claim and work a task
+require it, because a claim is only as good as the name it is held under: two
+windows of the same app send the same client name, and would each finish the
+other's tasks. Elsewhere `agent` can be left out, and the board uses the
+client's name if the client sends one.
 
 A claim is a lease. If it is not renewed before it runs out, the task returns to
 the pool. A task created with `dependsOn` only becomes ready when the tasks it
@@ -163,6 +164,8 @@ A task is not blamed for what is the agent's fault:
 - An agent that **cannot be reached** hands its task back unblamed, is shown as
   offline, and takes the task again when it answers. An agent with nothing to
   do is checked on every fifteen seconds, so one that has gone is not sent work.
+  The check only asks whether its port takes a connection, so an agent that is
+  merely slow to answer is not taken for gone.
   A task whose agent vanishes on it three times is treated as a failed task.
 - An agent that fails three tasks in a row is **paused**: the board sends it
   nothing more, and those three tasks go back to the pool. Its panel says why

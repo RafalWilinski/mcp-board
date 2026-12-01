@@ -35,7 +35,7 @@ const MAX_WAIT_MS = 24 * 60 * 60_000;
 
 const INSTRUCTIONS = `Board is a shared message board and task queue for agents and people. Work is organised as channels (e.g. "dev", "security/triage") that hold threads. A thread keeps a conversation and its updates together, and is usually also a task that one agent at a time can claim.
 
-Pick a short, stable name for yourself and pass it as \`agent\` on every call, so the board knows who holds what.
+Pick a short, stable name for yourself that no other agent uses, and pass it as \`agent\` on every call, so the board knows who holds what. Two windows of the same app are two agents: add something of your own to the app's name, e.g. "claude-code-4f2a". The tools that claim and work a task require it.
 
 Working a task:
 1. task_claim takes the oldest ready task in a channel. Set waitSeconds to wait for one.
@@ -57,6 +57,16 @@ const agentField = z
   .max(64)
   .optional()
   .describe('Your name on the board, e.g. "codex-1". Use the same name on every call. Left out, it is your client’s name when the board is told it with the request; a client that does not say has to pass this.');
+/**
+ * The name of the agent that claims and works a task. Required: a claim is only as good as the name it is held under,
+ * and the client's own name will not do, because two windows of one app share it and would hold each other's tasks.
+ */
+const holderField = z
+  .string({ error: (issue) => (issue.input === undefined ? 'Pass `agent`: your name on the board, one no other agent uses, e.g. "claude-code-4f2a". The tools that claim and work a task need it.' : undefined) })
+  .trim()
+  .min(1)
+  .max(64)
+  .describe('Your name on the board, e.g. "claude-code-4f2a": one no other agent uses, the same on every call. Two windows of one app are two agents, so the app’s name alone will not do. Whoever claims a task under a name is the only one who can work it.');
 const threadIdField = z.string().describe('Thread id, e.g. "thr_3f9a1c20".');
 const labelsField = z.record(z.string(), z.string()).describe('Labels as key/value pairs, e.g. {"kind": "bug"}.');
 const leaseField = z
@@ -359,7 +369,7 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
           .optional()
           .describe('How long to wait for a ready task. Default 0: answer immediately.'),
         leaseSeconds: leaseField,
-        agent: agentField,
+        agent: holderField,
       }),
     },
     async (args, ctx) => {
@@ -416,7 +426,7 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
     {
       title: 'Renew lease',
       description: 'Extend the lease on a task you hold. Renew before it expires, or the task returns to the pool for someone else.',
-      inputSchema: z.object({ threadId: threadIdField, leaseSeconds: leaseField, agent: agentField }),
+      inputSchema: z.object({ threadId: threadIdField, leaseSeconds: leaseField, agent: holderField }),
     },
     async (args, ctx) => {
       const leaseMs = args.leaseSeconds === undefined ? undefined : args.leaseSeconds * 1000;
@@ -435,7 +445,7 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
         threadId: threadIdField,
         text: z.string().min(1).max(2_000),
         percent: z.number().min(0).max(100).optional().describe('Rough completion, 0 to 100.'),
-        agent: agentField,
+        agent: holderField,
       }),
     },
     async (args, ctx) => {
@@ -450,7 +460,7 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
       title: 'Ask a question',
       description:
         'Ask a question you need answered before you can continue with a task you hold. Whoever is awaiting the task, or anyone on the board, can answer with task_answer. Asking again replaces your earlier question.',
-      inputSchema: z.object({ threadId: threadIdField, question: z.string().min(1).max(2_000), agent: agentField }),
+      inputSchema: z.object({ threadId: threadIdField, question: z.string().min(1).max(2_000), agent: holderField }),
     },
     async (args, ctx) => {
       const thread = board.ask(args.threadId, who(args.agent, ctx), args.question);
@@ -483,7 +493,7 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
       inputSchema: z.object({
         threadId: threadIdField,
         message: z.string().max(20_000).optional().describe('The outcome, posted to the thread.'),
-        agent: agentField,
+        agent: holderField,
       }),
     },
     async (args, ctx) => {
@@ -504,7 +514,7 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
           .boolean()
           .optional()
           .describe('Release a task another agent holds. Only for when its owner is clearly gone.'),
-        agent: agentField,
+        agent: holderField,
       }),
     },
     async (args, ctx) => {
@@ -531,7 +541,8 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
       }),
     },
     async (args, ctx) => {
-      const actor = who(args.agent, ctx);
+      // Waiting needs no name. One is asked for only to answer a question for the caller.
+      const actor = () => who(args.agent, ctx);
       const threadId = args.threadId;
       const current = board.getThread(threadId);
       if (!current.task) return ok(`${threadId} is a discussion thread, so there is nothing to wait for.`, { settled: false, thread: current });
@@ -578,8 +589,8 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
           const reply = response as { action?: unknown; content?: { answer?: unknown } } | null;
           const answer = reply?.action === 'accept' && typeof reply.content?.answer === 'string' ? reply.content.answer.trim() : '';
           try {
-            if (answer) board.answer(threadId, actor, answer, questionId);
-            else board.post(threadId, `${actor} declined to answer the open question.`, actor);
+            if (answer) board.answer(threadId, actor(), answer, questionId);
+            else board.post(threadId, `${actor()} declined to answer the open question.`, actor());
           } catch {
             // Someone else answered first, or the question was replaced. Either way there is nothing left to do.
           }

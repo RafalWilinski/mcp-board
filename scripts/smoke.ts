@@ -989,6 +989,30 @@ try {
     await tool('agent_stop', { name: 'wanderer', agent: 'rafal' });
   });
 
+  await check('an agent that is slow to answer is not taken for gone', async () => {
+    // Every answer from this agent takes four seconds, as from a busy machine or a slow link.
+    let delay = 0;
+    const slow = Bun.serve({
+      port: 0,
+      idleTimeout: 0,
+      async fetch(request) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        const target = new URL(new URL(request.url).pathname, echoUrl);
+        return fetch(target, { method: request.method, headers: request.headers, body: request.method === 'GET' ? undefined : await request.arrayBuffer() });
+      },
+    });
+    cleanup.push(() => slow.stop(true));
+    await tool('channel_create', { path: 'slow-lane' });
+    await tool('agent_connect', { url: `http://127.0.0.1:${slow.port}/mcp`, name: 'sluggish', channel: 'slow-lane', agent: 'rafal' });
+    delay = 4_000;
+    // The board checks on an agent with nothing to do every fifteen seconds. It used to wait three for an answer.
+    await new Promise((resolve) => setTimeout(resolve, 22_000));
+    const detail = (await tool('agent_detail', { name: 'sluggish' })).structuredContent;
+    assert.deepEqual([detail.state, detail.info.online], ['waiting for a task', true]);
+    delay = 0;
+    await tool('agent_stop', { name: 'sluggish', agent: 'rafal' });
+  });
+
   await check('the board starts a Pi agent as a process, and stops it', async () => {
     await tool('channel_create', { path: 'quiet' });
     const before = (await tool('board_snapshot')).structuredContent;
@@ -1048,10 +1072,29 @@ try {
 
     // It gives its name once, in a handshake the board does not keep. So to act it has to say who it is: one stand-in
     // name for every such client would make them a single agent, each able to finish the others' tasks.
-    const nameless = await legacy('tools/call', { name: 'task_claim', arguments: { channel: 'dev', labels: { kind: 'none' } } });
+    const nameless = await legacy('tools/call', { name: 'thread_create', arguments: { channel: 'dev', title: 'Who am I?' } });
     assert.equal(nameless.result.isError, true);
     assert.match(nameless.result.content[0].text, /Say who you are: pass `agent`/);
     assert.equal((await legacy('tools/call', { name: 'thread_list', arguments: {} })).result.isError, undefined, 'reading needs no name');
+  });
+
+  await check('two clients of the same app are two agents, not one', async () => {
+    await tool('channel_create', { path: 'windows' });
+    const { thread } = (await tool('thread_create', { channel: 'windows', title: 'Two windows want this' })).structuredContent;
+    // Two windows of one app send the same client name. A claim held under it would be either window's to finish.
+    const unnamed = await rpc('tools/call', { name: 'task_claim', arguments: { threadId: thread.id } });
+    assert.equal(unnamed.result.isError, true);
+    assert.match(unnamed.result.content[0].text, /Pass `agent`: your name on the board, one no other agent uses/);
+    const listed = (await rpc('tools/list')).result.tools.find((t: Json) => t.name === 'task_complete');
+    assert.ok(listed.inputSchema.required.includes('agent'), 'a model sees it is required before it calls');
+    // Named, the second window is refused the first one's task.
+    assert.equal((await tool('task_claim', { threadId: thread.id, agent: 'claude-code-1' })).structuredContent.claimed, true);
+    const other = await tool('task_complete', { threadId: thread.id, message: 'not mine', agent: 'claude-code-2' });
+    assert.equal(other.isError, true);
+    assert.match(other.content[0].text, /claimed by claude-code-1, not claude-code-2/);
+    // Reading and watching still need no name.
+    assert.equal((await rpc('tools/call', { name: 'thread_read', arguments: { threadId: thread.id } })).result.isError, undefined);
+    await tool('task_complete', { threadId: thread.id, message: 'done', agent: 'claude-code-1' });
   });
 
   await check('a 2025-era client that gives up on a wait is not handed the next task', async () => {
