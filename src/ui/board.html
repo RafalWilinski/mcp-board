@@ -550,6 +550,20 @@ function applyFocus() {
 
 function httpTransport() {
   let id = 0;
+  // The board put a token in this page when it served it. The tools that exist only for the page ask for it back.
+  const tokenIn = (doc) => doc.querySelector('meta[name="board-page-token"]')?.content ?? '';
+  let pageToken = tokenIn(document);
+  // A board that has restarted has a new token, and this is still its page: read the new one from a fresh copy.
+  async function renewPageToken() {
+    try {
+      const fresh = tokenIn(new DOMParser().parseFromString(await (await fetch('/', { cache: 'no-store' })).text(), 'text/html'));
+      if (!fresh || fresh === pageToken) return false;
+      pageToken = fresh;
+      return true;
+    } catch {
+      return false;
+    }
+  }
   const post = (method, params, name, signal) =>
     fetch('/mcp', {
       method: 'POST',
@@ -560,6 +574,7 @@ function httpTransport() {
         'MCP-Protocol-Version': '2026-07-28',
         'Mcp-Method': method,
         ...(name ? { 'Mcp-Name': name } : {}),
+        ...(pageToken ? { 'Board-Page-Token': pageToken } : {}),
       },
       body: JSON.stringify({
         jsonrpc: '2.0',
@@ -595,7 +610,7 @@ function httpTransport() {
     openLink(url) {
       window.open(url, '_blank', 'noopener');
     },
-    async call(name, args) {
+    async call(name, args, renewed = false) {
       const url = new URL('/mcp', location.href).href;
       let response;
       try {
@@ -616,6 +631,7 @@ function httpTransport() {
           throw problem(`the board answered with HTTP ${response.status}`, { http: { status: response.status, body: text.slice(0, 600) }, url });
         }
       }
+      if (message?.error?.data?.pageOnly && !renewed && (await renewPageToken())) return this.call(name, args, true);
       if (message?.error) throw problem(message.error.message, { refused: message.error, http: { status: response.status } });
       return unwrap(message?.result);
     },

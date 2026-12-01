@@ -14,6 +14,8 @@ export const PROTOCOL_VERSION = '2026-07-28';
 
 export const EXT_TASKS = 'io.modelcontextprotocol/tasks';
 export const EXT_EVENTS = 'io.modelcontextprotocol/events';
+/** MCP Apps: a client that declares it can show the board's page. */
+export const EXT_APPS = 'io.modelcontextprotocol/ui';
 
 export const META_PROTOCOL_VERSION = 'io.modelcontextprotocol/protocolVersion';
 export const META_CLIENT_INFO = 'io.modelcontextprotocol/clientInfo';

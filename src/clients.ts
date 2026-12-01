@@ -7,9 +7,8 @@
  * what will and will not work with the client they just connected, from what
  * that client really sent.
  */
-import { EXT_EVENTS, EXT_TASKS, META_CLIENT_CAPABILITIES, META_CLIENT_INFO, META_PROTOCOL_VERSION } from './protocol.ts';
+import { EXT_APPS, EXT_EVENTS, EXT_TASKS, META_CLIENT_CAPABILITIES, META_CLIENT_INFO, META_PROTOCOL_VERSION } from './protocol.ts';
 
-const EXT_UI = 'io.modelcontextprotocol/ui';
 const MAX_CLIENTS = 24;
 
 type Json = Record<string, unknown>;
@@ -66,7 +65,7 @@ export class ClientLog {
     };
     client.tasks ||= isObject(extensions[EXT_TASKS]);
     client.events ||= isObject(extensions[EXT_EVENTS]) || method.startsWith('events/');
-    client.apps ||= isObject(extensions[EXT_UI]);
+    client.apps ||= isObject(extensions[EXT_APPS]);
     client.elicitation ||= isObject(elicitation) && (Object.keys(elicitation).length === 0 || isObject(elicitation.form));
     client.lastSeen = at;
     if (known) return;

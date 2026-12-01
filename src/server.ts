@@ -12,6 +12,7 @@ import {
   localhostAllowedOrigins,
   originValidationResponse,
 } from '@modelcontextprotocol/server';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { AgentManager } from './agents.ts';
@@ -20,6 +21,7 @@ import { ClientLog } from './clients.ts';
 import { openEventStreams } from './events.ts';
 import { extensionHandler } from './http.ts';
 import { createBoardServer } from './mcp.ts';
+import { mayUsePageTools } from './page.ts';
 import { SERVER_INFO } from './protocol.ts';
 import { TaskStore } from './tasks.ts';
 import { publicFile, standaloneHtml } from './ui.ts';
@@ -69,11 +71,14 @@ const connect = () => {
   };
 };
 
-const mcp = createMcpHandler(() => createBoardServer({ board, tasks, agents, connect, wire }), {
+/** Put in the page this board serves, and asked for back by the tools that exist only for that page. New with every start. */
+const pageToken = randomBytes(24).toString('base64url');
+
+const mcp = createMcpHandler((ctx) => createBoardServer({ board, tasks, agents, connect, wire, page: mayUsePageTools(ctx) }), {
   onerror: (error) => console.error('[mcp]', error.message),
 });
 
-const handleMcp = extensionHandler(mcp, tasks, { onMessage: (message) => clients.note(message), serverInfo: SERVER_INFO, wire });
+const handleMcp = extensionHandler(mcp, tasks, { onMessage: (message) => clients.note(message), serverInfo: SERVER_INFO, wire, pageToken });
 
 const server = Bun.serve({
   hostname: host,
@@ -91,7 +96,7 @@ const server = Bun.serve({
     const path = new URL(request.url).pathname;
     if (path === '/mcp') return handleMcp(request);
     if (request.method === 'GET' && (path === '/' || path === '/index.html')) {
-      return new Response(standaloneHtml(new URL(request.url).origin), { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+      return new Response(standaloneHtml(new URL(request.url).origin, pageToken), { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
     }
     if (request.method === 'GET') {
       const file = publicFile(path);

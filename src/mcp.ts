@@ -158,9 +158,11 @@ export interface BoardServerDeps {
   connect?: () => Json;
   /** Every MCP message in and out of the board. Shown by the UI's wire log. */
   wire?: WireLog;
+  /** Whether the request this server is built for may use the tools that exist for the board's own page. See `page.ts`. */
+  page?: boolean;
 }
 
-export function createBoardServer({ board, tasks, agents, connect, wire }: BoardServerDeps): McpServer {
+export function createBoardServer({ board, tasks, agents, connect, wire, page = false }: BoardServerDeps): McpServer {
   const mcp = new McpServer(SERVER_INFO, {
     instructions: INSTRUCTIONS,
     capabilities: { extensions: { [EXT_TASKS]: {}, [EXT_EVENTS]: {} } },
@@ -624,57 +626,61 @@ export function createBoardServer({ board, tasks, agents, connect, wire }: Board
     },
   );
 
-  registerAppTool(
-    mcp,
-    'board_snapshot',
-    {
-      title: 'Board snapshot',
-      description: 'Used by the board UI to load the whole board.',
-      inputSchema: z.object({}),
-      annotations: { readOnlyHint: true },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    async () => ok('Board snapshot.', snapshot(board, agents, connect)),
-  );
+  // These two are for the page alone, like the wire log and the agent tools further down. `PAGE_TOOLS` in `page.ts`
+  // names them all, and a request from anyone else gets a server without them.
+  if (page) {
+    registerAppTool(
+      mcp,
+      'board_snapshot',
+      {
+        title: 'Board snapshot',
+        description: 'Used by the board UI to load the whole board.',
+        inputSchema: z.object({}),
+        annotations: { readOnlyHint: true },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async () => ok('Board snapshot.', snapshot(board, agents, connect)),
+    );
 
-  registerAppTool(
-    mcp,
-    'board_wait',
-    {
-      title: 'Wait for board activity',
-      description:
-        'Used by the board UI when it runs inside a host: holds the call open until something happens after the cursor, then returns the new events. A host proxies tool calls for the UI but not event streams, so this is how the embedded UI stays live.',
-      inputSchema: z.object({
-        cursor: z.string().regex(/^\d{1,15}$/),
-        timeoutSeconds: z.number().positive().max(25).optional(),
-      }),
-      annotations: { readOnlyHint: true },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    async (args, ctx) => {
-      const after = Math.min(Number(args.cursor), board.cursor);
-      if (board.eventsAfter(after).events.length === 0) {
-        let unsubscribe = () => {};
-        const next = new Promise<true>((resolve) => {
-          unsubscribe = board.subscribe(() => resolve(true));
+    registerAppTool(
+      mcp,
+      'board_wait',
+      {
+        title: 'Wait for board activity',
+        description:
+          'Used by the board UI when it runs inside a host: holds the call open until something happens after the cursor, then returns the new events. A host proxies tool calls for the UI but not event streams, so this is how the embedded UI stays live.',
+        inputSchema: z.object({
+          cursor: z.string().regex(/^\d{1,15}$/),
+          timeoutSeconds: z.number().positive().max(25).optional(),
+        }),
+        annotations: { readOnlyHint: true },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async (args, ctx) => {
+        const after = Math.min(Number(args.cursor), board.cursor);
+        if (board.eventsAfter(after).events.length === 0) {
+          let unsubscribe = () => {};
+          const next = new Promise<true>((resolve) => {
+            unsubscribe = board.subscribe(() => resolve(true));
+          });
+          const arrived = await Promise.race([next, sleep((args.timeoutSeconds ?? 20) * 1000, ctx.mcpReq.signal)]);
+          unsubscribe();
+          // A burst of changes usually lands together; give it a moment so it travels in one response.
+          if (arrived) await sleep(40, ctx.mcpReq.signal);
+        }
+        const { events, truncated } = board.eventsAfter(after);
+        return ok(`${events.length} events.`, {
+          events: events.map(activityOccurrence),
+          cursor: String(board.cursor),
+          truncated: truncated || Number(args.cursor) > board.cursor,
         });
-        const arrived = await Promise.race([next, sleep((args.timeoutSeconds ?? 20) * 1000, ctx.mcpReq.signal)]);
-        unsubscribe();
-        // A burst of changes usually lands together; give it a moment so it travels in one response.
-        if (arrived) await sleep(40, ctx.mcpReq.signal);
-      }
-      const { events, truncated } = board.eventsAfter(after);
-      return ok(`${events.length} events.`, {
-        events: events.map(activityOccurrence),
-        cursor: String(board.cursor),
-        truncated: truncated || Number(args.cursor) > board.cursor,
-      });
-    },
-  );
+      },
+    );
+  }
 
   registerDebugTools(mcp, { board, agents, wire });
 
-  if (wire) {
+  if (page && wire) {
     registerAppTool(
       mcp,
       'board_wire',
@@ -706,7 +712,7 @@ export function createBoardServer({ board, tasks, agents, connect, wire }: Board
     );
   }
 
-  if (agents) {
+  if (page && agents) {
     const takesField = z
       .string()
       .max(2_000)
@@ -828,9 +834,8 @@ export function createBoardServer({ board, tasks, agents, connect, wire }: Board
       {
         title: 'Check MCP servers',
         description:
-          'Used by the board UI: reads MCP servers (given, or an agent’s own), connects to each from this machine as a Pi agent would, and says whether it answers, which tools it has, or that it needs a sign-in. Servers that were given come back as read, under mcpServers; an agent’s own configs are never returned.',
+          'Used by the board UI: reads MCP servers (given, or an agent’s own), connects to each from this machine as a Pi agent would, and says whether it answers, which tools it has, or that it needs a sign-in. A server given as a command is started to find out. Servers that were given come back as read, under mcpServers; an agent’s own configs are never returned.',
         inputSchema: z.object({ name: z.string().optional().describe('An agent whose servers to check.'), mcpServers: mcpServersField }),
-        annotations: { readOnlyHint: true },
         _meta: { ui: { visibility: ['app'] } },
       },
       async (args) => {

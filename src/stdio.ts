@@ -71,6 +71,11 @@ async function ensureServer(): Promise<void> {
 const inFlight = new Map<string | number, AbortController>();
 /** The revision a 2025-era client settled on in `initialize`, which it then expects on every request. */
 let negotiated: string | undefined;
+/**
+ * The extensions that client declared in `initialize`. Its later requests do not repeat them, and the board keeps no
+ * session, so they travel with each request: the board offers the tools for its page only to a host that shows it.
+ */
+let declared: string[] = [];
 
 async function forward(message: Json): Promise<void> {
   const { id, method, params } = message;
@@ -86,8 +91,10 @@ async function forward(message: Json): Promise<void> {
     headers['MCP-Protocol-Version'] = modern;
     headers['Mcp-Method'] = method;
     if (typeof name === 'string') headers['Mcp-Name'] = name;
-  } else if (negotiated && method !== 'initialize') {
-    headers['MCP-Protocol-Version'] = negotiated;
+  } else {
+    if (method === 'initialize') declared = Object.keys(params?.capabilities?.extensions ?? {});
+    else if (negotiated) headers['MCP-Protocol-Version'] = negotiated;
+    if (declared.length > 0) headers['Board-Client-Extensions'] = declared.join(', ');
   }
 
   try {

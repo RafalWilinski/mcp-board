@@ -1,12 +1,14 @@
 /**
  * The HTTP front of an MCP server that speaks the Tasks and Events extensions.
  *
- * It sits before the SDK's handler for the two things the SDK does not cover:
- * the `Mcp-Name` header rule for event methods, and `subscriptions/listen`
- * requests that ask for task notifications.
+ * It sits before the SDK's handler for the things the SDK does not cover: the
+ * `Mcp-Name` header rule for event methods, `subscriptions/listen` requests
+ * that ask for task notifications, and deciding which requests may use the
+ * tools that exist for the board's own page (see `page.ts`).
  */
 import type { McpHttpHandler } from '@modelcontextprotocol/server';
 import { EVENT_METHODS_WITH_NAME } from './events.ts';
+import { PAGE_TOOLS, fromThePage, pageAccess, pageOnlyResponse } from './page.ts';
 import { ErrorCode, META_CLIENT_INFO, jsonRpcError } from './protocol.ts';
 import { isTaskListen, serveTaskListen } from './tasks.ts';
 import type { TaskStore } from './tasks.ts';
@@ -26,7 +28,13 @@ function sender(params: unknown): string {
 export function extensionHandler(
   mcp: McpHttpHandler,
   tasks: TaskStore,
-  options: { onMessage?: (message: unknown) => void; serverInfo?: Record<string, unknown>; wire?: WireLog } = {},
+  options: {
+    onMessage?: (message: unknown) => void;
+    serverInfo?: Record<string, unknown>;
+    wire?: WireLog;
+    /** The token this board put in the page it serves. Without one, no request may use the page's tools. */
+    pageToken?: string;
+  } = {},
 ): (request: Request) => Promise<Response> {
   return async (request) => {
     if (request.method !== 'POST') return mcp.fetch(request);
@@ -38,6 +46,7 @@ export function extensionHandler(
     }
     options.onMessage?.(message);
     const { id, method, params } = (message ?? {}) as { id?: unknown; method?: unknown; params?: { name?: unknown } };
+    const page = options.pageToken !== undefined && fromThePage(request, message, options.pageToken);
 
     const answer = async (): Promise<Response> => {
       if (typeof method === 'string' && EVENT_METHODS_WITH_NAME.has(method) && typeof params?.name === 'string') {
@@ -53,7 +62,10 @@ export function extensionHandler(
         }
       }
       if (isTaskListen(message)) return serveTaskListen(message, tasks, request.signal, options.serverInfo);
-      return mcp.fetch(request);
+      // The server built for this request has the page's tools only if it may use them. Saying so here, and not
+      // leaving it at "tool not found", tells a page with an old token what is wrong.
+      if (method === 'tools/call' && typeof params?.name === 'string' && PAGE_TOOLS.has(params.name) && !page) return pageOnlyResponse(id, params.name);
+      return mcp.fetch(request, pageAccess(page));
     };
 
     const wire = options.wire;

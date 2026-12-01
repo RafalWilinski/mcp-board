@@ -9,6 +9,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { PAGE_TOKEN_META } from './page.ts';
 
 const here = (file: string) => new URL(`./ui/${file}`, import.meta.url);
 
@@ -73,11 +74,16 @@ function meta(origin: string): string {
   ].join('\n');
 }
 
-export function standaloneHtml(origin: string): string {
-  return page().replace('<!--META-->', () => meta(origin)).replace('<!--APP_BRIDGE-->', '');
+/**
+ * `pageToken` is what the page sends back to use the tools that exist only for it. Another site cannot read it: the
+ * server sends no CORS headers, and on loopback it refuses requests from another origin outright.
+ */
+export function standaloneHtml(origin: string, pageToken: string): string {
+  const token = `<meta name="${PAGE_TOKEN_META}" content="${pageToken}">`;
+  return page().replace('<!--META-->', () => `${meta(origin)}\n${token}`).replace('<!--APP_BRIDGE-->', '');
 }
 
-/** Inside a host the page has no address of its own, so it carries no links to icons or previews. */
+/** Inside a host the page has no address of its own, so it carries no links to icons or previews, and no token: the host speaks for it. */
 export function embeddedHtml(): string {
   return page().replace('<!--META-->', '').replace('<!--APP_BRIDGE-->', () => `<script type="module">${appBridge()}</script>`);
 }

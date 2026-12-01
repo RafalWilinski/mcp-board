@@ -7,15 +7,20 @@
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { existsSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createTaskSessionFromClient, resultFromTaskOutcome } from '@modelcontextprotocol/ext-tasks/client';
 import { McpClient } from '../src/client.ts';
+import { CLIENT_EXTENSIONS_HEADER, PAGE_TOKEN_HEADER, PAGE_TOOLS } from '../src/page.ts';
 
 const PORT = 39_000 + Math.floor(Math.random() * 900);
 const URL_MCP = `http://127.0.0.1:${PORT}/mcp`;
 const TASKS = 'io.modelcontextprotocol/tasks';
 const EVENTS = 'io.modelcontextprotocol/events';
+const APPS = 'io.modelcontextprotocol/ui';
 
 type Json = Record<string, any>;
 
@@ -29,10 +34,17 @@ await new Promise<void>((resolve, reject) => {
   server.on('exit', (code) => reject(new Error(`server exited with ${code}`)));
 });
 
+/** The token the board put in its page. The page sends it back to use the tools that exist only for it, and so does this suite when it acts as the page. */
+const PAGE_TOKEN = (await (await fetch(URL_MCP.replace('/mcp', '/'))).text()).match(/<meta name="board-page-token" content="([^"]+)">/)?.[1] ?? '';
+
 let nextId = 1;
 const WITH_TASKS = { extensions: { [TASKS]: {} }, elicitation: {} };
 
-function request(method: string, params: Json, options: { caps?: Json; name?: string | null; signal?: AbortSignal } = {}) {
+function request(
+  method: string,
+  params: Json,
+  options: { caps?: Json; name?: string | null; signal?: AbortSignal; page?: boolean; headers?: Record<string, string> } = {},
+) {
   const name = options.name === undefined ? (params.name ?? params.taskId ?? params.uri) : options.name;
   return fetch(URL_MCP, {
     method: 'POST',
@@ -43,6 +55,8 @@ function request(method: string, params: Json, options: { caps?: Json; name?: st
       'mcp-protocol-version': '2026-07-28',
       'mcp-method': method,
       ...(typeof name === 'string' ? { 'mcp-name': name } : {}),
+      ...(options.page ? { [PAGE_TOKEN_HEADER]: PAGE_TOKEN } : {}),
+      ...options.headers,
     },
     body: JSON.stringify({
       jsonrpc: '2.0',
@@ -67,8 +81,9 @@ async function rpc(method: string, params: Json = {}, options: Parameters<typeof
   return { status: response.status, ...body };
 }
 
+/** Calls a tool. One that exists only for the board's page is called the way the page calls it: with the page's token. */
 async function tool(name: string, args: Json = {}, caps?: Json): Promise<Json> {
-  const { result, error } = await rpc('tools/call', { name, arguments: args }, { caps });
+  const { result, error } = await rpc('tools/call', { name, arguments: args }, { caps, page: PAGE_TOOLS.has(name) });
   assert.equal(error, undefined, `${name} failed: ${JSON.stringify(error)}`);
   return result;
 }
@@ -119,6 +134,18 @@ function stream(method: string, params: Json, options: Parameters<typeof request
   };
 }
 
+/** A request as a 2025-era client sends it: no envelope, so nothing in it says who is asking or what they support. */
+async function legacy(method: string, params: Json, headers: Record<string, string> = {}): Promise<Json> {
+  const response = await fetch(URL_MCP, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }),
+  });
+  const text = await response.text();
+  const payload = text.startsWith('{') ? text : text.split('\n').find((line) => line.startsWith('data: '))!.slice(6);
+  return JSON.parse(payload) as Json;
+}
+
 const passed: string[] = [];
 const cleanup: Array<() => void> = [];
 async function check(name: string, run: () => Promise<void>) {
@@ -146,7 +173,52 @@ try {
     }
     const open = result.tools.find((t: Json) => t.name === 'board_open');
     assert.equal(open._meta.ui.resourceUri, 'ui://board/board.html');
-    assert.deepEqual(result.tools.find((t: Json) => t.name === 'board_wait')._meta.ui.visibility, ['app']);
+    assert.deepEqual(names.filter((name: string) => PAGE_TOOLS.has(name)), [], 'the tools for the board’s own page are not shown to other clients');
+  });
+
+  await check('the tools for the board’s own page are kept from every other client', async () => {
+    const forApp = (tools: Json[]) => tools.filter((t) => t._meta?.ui?.visibility?.join() === 'app').map((t) => t.name).sort();
+    const listed = async (options: Parameters<typeof request>[2] = {}) => forApp((await rpc('tools/list', {}, options)).result.tools);
+    const all = [...PAGE_TOOLS].sort();
+    // A status check of a server given as a command runs that command, which leaves this file behind.
+    const marker = join(tmpdir(), `board-smoke-${process.pid}-ran`);
+    const probe = { mcpServers: { probe: { command: process.execPath, args: ['-e', `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "")`] } } };
+    rmSync(marker, { force: true });
+    cleanup.push(() => rmSync(marker, { force: true }));
+
+    // An ordinary client, which is what a model is connected through: not shown them, and refused when it names one.
+    assert.deepEqual(await listed(), []);
+    const refused = await rpc('tools/call', { name: 'agent_mcp_check', arguments: probe });
+    assert.equal(refused.error?.data?.pageOnly, true);
+    assert.match(refused.error.message, /agent_mcp_check is one of the tools for the board's own page/);
+    assert.equal(existsSync(marker), false, 'a client that is not the page must not get a command run');
+    for (const name of all) assert.equal((await rpc('tools/call', { name, arguments: {} })).error?.data?.pageOnly, true, name);
+    // A wrong token is no token.
+    const wrong = { headers: { [PAGE_TOKEN_HEADER]: 'x'.repeat(PAGE_TOKEN.length) } };
+    assert.deepEqual(await listed(wrong), []);
+    assert.equal((await rpc('tools/call', { name: 'board_snapshot', arguments: {} }, wrong)).error?.data?.pageOnly, true);
+
+    // The page, with the token the board put in it. The same check now runs, which also shows the file is a fair test.
+    assert.ok(PAGE_TOKEN.length >= 32, 'the page carries a token');
+    assert.deepEqual(await listed({ page: true }), all);
+    const checked = (await tool('agent_mcp_check', probe)).structuredContent;
+    assert.equal(checked.status[0].state, 'failed', 'it is not an MCP server');
+    assert.equal(existsSync(marker), true);
+    const check = (await rpc('tools/list', {}, { page: true })).result.tools.find((t: Json) => t.name === 'agent_mcp_check');
+    assert.equal(check.annotations?.readOnlyHint, undefined, 'a check that can start a process is not read-only');
+
+    // A host that shows the page declares MCP Apps, and gets them for the page to call through it.
+    const host = new McpClient(URL_MCP, 'smoke-apps-host', { extensions: { [APPS]: {} } });
+    assert.deepEqual(forApp(await host.listTools()), all);
+    assert.ok(Array.isArray((await host.callTool('board_snapshot')).structuredContent.channels));
+
+    // A 2025-era client says what it supports once, in a handshake the board does not keep. Over HTTP it is an
+    // ordinary client. Behind the stdio bridge, which repeats what its client declared, a host is known as one.
+    await legacy('initialize', { protocolVersion: '2025-06-18', capabilities: { extensions: { [APPS]: {} } }, clientInfo: { name: 'old-host', version: '1' } });
+    assert.deepEqual(forApp((await legacy('tools/list', {})).result.tools), []);
+    assert.equal((await legacy('tools/call', { name: 'agent_start', arguments: {} })).error?.data?.pageOnly, true);
+    assert.deepEqual(forApp((await legacy('tools/list', {}, { [CLIENT_EXTENSIONS_HEADER]: `${TASKS}, ${APPS}` })).result.tools), all);
+    assert.deepEqual(forApp((await legacy('tools/list', {}, { [CLIENT_EXTENSIONS_HEADER]: TASKS })).result.tools), []);
   });
 
   await check('events/poll with a null cursor starts from now', async () => {
@@ -429,14 +501,20 @@ try {
   });
 
   await check('the stdio bridge serves hosts that launch a process, in both protocol eras', async () => {
+    const bridge = () => new StdioClientTransport({ command: process.execPath, args: ['src/stdio.ts'], env: { ...process.env, BOARD_URL: URL_MCP } as Record<string, string> });
     for (const mode of ['legacy', 'auto'] as const) {
       const client = new Client({ name: `smoke-stdio-${mode}`, version: '1.0.0' }, { versionNegotiation: { mode } });
-      await client.connect(
-        new StdioClientTransport({ command: process.execPath, args: ['src/stdio.ts'], env: { ...process.env, BOARD_URL: URL_MCP } as Record<string, string> }),
-      );
+      await client.connect(bridge());
       assert.equal(client.getProtocolEra(), mode === 'auto' ? 'modern' : 'legacy');
       const { tools } = await client.listTools();
       assert.ok(tools.some((t) => t.name === 'board_open' && (t._meta as Json)?.ui?.resourceUri === 'ui://board/board.html'));
+      assert.equal(tools.some((t) => PAGE_TOOLS.has(t.name)), false, 'an ordinary client is not shown the page’s tools');
+      // A host that shows MCP Apps is: the page it shows calls them through it.
+      const host = new Client({ name: `smoke-stdio-host-${mode}`, version: '1.0.0' }, { versionNegotiation: { mode }, capabilities: { extensions: { [APPS]: {} } } });
+      await host.connect(bridge());
+      assert.equal((await host.listTools()).tools.filter((t) => PAGE_TOOLS.has(t.name)).length, PAGE_TOOLS.size);
+      assert.ok(((await host.callTool({ name: 'board_snapshot', arguments: {} })).structuredContent as Json).cursor);
+      await host.close();
       const opened = await client.callTool({ name: 'board_open', arguments: { channel: 'dev' } });
       assert.equal((opened.structuredContent as Json).focusChannel, 'dev');
       const resource = await client.readResource({ uri: 'ui://board/board.html' });
@@ -810,8 +888,6 @@ try {
     assert.deepEqual((await tool('board_snapshot')).structuredContent.agents.map((a: Json) => a.name).sort(), names);
     for (const name of names) await tool('agent_stop', { name, agent: 'rafal' });
     await until('both to stop', async () => (await tool('board_snapshot')).structuredContent.agents.length === 0);
-    const hidden = (await rpc('tools/list')).result.tools.find((t: Json) => t.name === 'agent_start');
-    assert.deepEqual(hidden._meta.ui.visibility, ['app'], 'adding agents is for the UI, not for models');
   });
 
   await check('a Pi that cannot run is refused when it is started, not one failed task at a time', async () => {
@@ -823,7 +899,8 @@ try {
     });
     cleanup.push(() => other.kill());
     await new Promise<void>((resolve) => other.stdout.on('data', (chunk: Buffer) => chunk.toString().includes('MCP') && resolve()));
-    const client = new McpClient(`http://127.0.0.1:${port}/mcp`, 'smoke');
+    // Asked the way a host that shows the page would: adding agents is not for ordinary clients.
+    const client = new McpClient(`http://127.0.0.1:${port}/mcp`, 'smoke', { extensions: { [APPS]: {} } });
     const refused = await client.callTool('agent_start', { agent: 'rafal' });
     assert.equal(refused.isError, true);
     assert.match(refused.content[0].text, /The agent did not start\..*Pi has no model "nope\/none"/s);
@@ -832,16 +909,6 @@ try {
   });
 
   await check('a 2025-era client still gets the tools, with waits handled inline', async () => {
-    const legacy = async (method: string, params: Json) => {
-      const response = await fetch(URL_MCP, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }),
-      });
-      const text = await response.text();
-      const payload = text.startsWith('{') ? text : text.split('\n').find((line) => line.startsWith('data: '))!.slice(6);
-      return JSON.parse(payload) as Json;
-    };
     const init = await legacy('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'old', version: '1' } });
     assert.equal(init.result.protocolVersion, '2025-06-18');
     const claim = await legacy('tools/call', { name: 'task_claim', arguments: { channel: 'ops-missing' } });
@@ -927,8 +994,10 @@ try {
       assert.equal(response.status, 200, path);
       assert.equal(response.headers.get('content-type'), type, path);
     }
+    assert.ok(page.includes(`<meta name="board-page-token" content="${PAGE_TOKEN}">`), 'the page carries its token');
     const app = (await rpc('resources/read', { uri: 'ui://board/board.html' })).result.contents[0].text as string;
     assert.ok(!app.includes('og:image') && !app.includes('<!--META-->'), 'the embedded page carries no links of its own');
+    assert.ok(!app.includes('<meta name="board-page-token"') && !app.includes(PAGE_TOKEN), 'and no token: any client can read it');
   });
 
   console.log(`\n${passed.length} checks passed.`);
