@@ -46,6 +46,7 @@ import { dirname, join, resolve } from 'node:path';
 import { BoardError } from './board.ts';
 import type { Board, BoardEvent, ThreadView } from './board.ts';
 import { McpClient, McpError, textOf } from './client.ts';
+import { checkPiModel } from './pi-models.ts';
 import { checkMcpServers, limitMcpServers, parseMcpServers, startMcpSignIn, summarise } from './mcp-servers.ts';
 import type { McpServerStatus, McpServerSummary, McpServers } from './mcp-servers.ts';
 import type { WireTap } from './client.ts';
@@ -65,6 +66,8 @@ export interface AgentInfo {
   instructions?: string;
   /** The work it is meant to take, in plain language. Absent means anything that is ready. */
   takes?: string;
+  /** A Pi agent's model, as `provider/model-id`. Absent means Pi's own default. */
+  model?: string;
   /**
    * Its MCP servers, as far as anyone may see them: each one's name and where it is. Their configs can hold
    * credentials, so those stay on the board and go only to the agent, with each task.
@@ -301,6 +304,7 @@ export class AgentManager {
     const name = this.pickName(input.name, probe.name);
     const described = this.describe(input, name, actor);
     if (described.takes && !probe.matches) throw cannotMatch(name);
+    if (input.model?.trim()) throw new BoardError('invalid', 'Only a Pi agent started here takes a model. A connected agent picks its own.');
     return this.register({ ...described, kind: 'mcp', url: url.href, online: true, streams: probe.streams, matches: probe.matches }, servers, undefined, actor);
   }
 
@@ -321,6 +325,7 @@ export class AgentManager {
   private async startReserved(name: string, input: AgentSettings, actor: string): Promise<AgentInfo> {
     const described = this.describe(input, name, actor);
     const servers = parseMcpServers(input.mcpServers);
+    const model = await checkPiModel(input.model);
 
     mkdirSync(this.options.logDir, { recursive: true });
     const logFile = join(this.options.logDir, `${name}.log`);
@@ -329,7 +334,7 @@ export class AgentManager {
     const child = spawn(process.execPath, [join(this.options.root, 'agents', 'pi-agent.ts')], {
       cwd: this.options.root,
       stdio: ['ignore', out, out],
-      env: { ...process.env, PORT: '0', PI_AGENT_NAME: name, AGENT_MANAGED: '1' },
+      env: { ...process.env, PORT: '0', PI_AGENT_NAME: name, AGENT_MANAGED: '1', ...(model ? { PI_MODEL: model } : {}) },
     });
     closeSync(out);
     let exited = false;
@@ -350,7 +355,7 @@ export class AgentManager {
       child.kill('SIGKILL');
       throw new BoardError('invalid', `The agent started but does not answer: ${error.message}`);
     });
-    return this.register({ ...described, kind: 'pi', url, online: true, streams: probe.streams, matches: probe.matches }, servers, child, actor, { file: logFile, from });
+    return this.register({ ...described, model, kind: 'pi', url, online: true, streams: probe.streams, matches: probe.matches }, servers, child, actor, { file: logFile, from });
   }
 
   /**
@@ -361,11 +366,13 @@ export class AgentManager {
    * rest there are `addMcpServers`, which adds servers or replaces those of the same name, and
    * `removeMcpServers`, which takes names.
    */
-  update(name: string, input: AgentChanges, actor: string): AgentInfo {
+  async update(name: string, input: AgentChanges, actor: string): Promise<AgentInfo> {
     this.mustBeEnabled();
     const entry = this.agents.get(name);
     if (!entry) throw new BoardError('not_found', `No agent named ${name}.`);
     const { info } = entry;
+    if (input.model?.trim() && info.kind !== 'pi') throw new BoardError('invalid', 'Only a Pi agent started here takes a model. A connected agent picks its own.');
+    const model = input.model !== undefined && info.kind === 'pi' ? await checkPiModel(input.model) : info.model;
     const next = this.describe(
       {
         channel: input.channel !== undefined ? input.channel : info.channel,
@@ -382,7 +389,8 @@ export class AgentManager {
     limitMcpServers(servers);
 
     const settings = ['channel', 'instructions', 'takes'] as const;
-    const changed: Array<(typeof settings)[number] | 'mcpServers'> = settings.filter((key) => (next[key] ?? null) !== (info[key] ?? null));
+    const changed: Array<(typeof settings)[number] | 'mcpServers' | 'model'> = settings.filter((key) => (next[key] ?? null) !== (info[key] ?? null));
+    if ((model ?? null) !== (info.model ?? null)) changed.push('model');
     if (JSON.stringify(servers) !== JSON.stringify(entry.servers)) changed.push('mcpServers');
     if (changed.length === 0) return { ...info };
     if (changed.includes('takes')) {
@@ -390,9 +398,9 @@ export class AgentManager {
       entry.matchError = undefined;
     }
     entry.servers = servers;
-    Object.assign(info, { channel: next.channel, instructions: next.instructions, takes: next.takes, mcpServers: publicServers(servers) });
+    Object.assign(info, { channel: next.channel, instructions: next.instructions, takes: next.takes, model, mcpServers: publicServers(servers) });
     this.save();
-    const words = { channel: 'channel', instructions: 'instructions', takes: 'what it takes', mcpServers: 'MCP servers' };
+    const words = { channel: 'channel', instructions: 'instructions', takes: 'what it takes', model: 'model', mcpServers: 'MCP servers' };
     this.announce('agent.updated', actor, entry, `${actor} changed ${changed.map((key) => words[key]).join(', ')} of agent ${name}`);
     entry.wake.abort();
     return { ...info };
@@ -737,6 +745,8 @@ export class AgentManager {
       const args = {
         task: describeTask(thread, board.getMessages(threadId)),
         ...(info.instructions ? { instructions: info.instructions } : {}),
+        // Always, to a Pi agent: an empty one means Pi's default, not the model the process was started with.
+        ...(info.kind === 'pi' ? { model: info.model ?? '' } : {}),
         ...(Object.keys(entry.servers).length ? { mcpServers: entry.servers } : {}),
         context: { source: 'mcp-board', threadId, channel: thread.channel, title: thread.title, labels: thread.labels },
       };
@@ -849,6 +859,7 @@ export class AgentManager {
         MATCH_TOOL,
         {
           takes,
+          ...(info.kind === 'pi' ? { model: info.model ?? '' } : {}),
           tasks: threads.map((thread) => ({
             id: thread.id,
             title: thread.title,
@@ -1117,6 +1128,8 @@ export interface AgentSettings {
   channel?: string;
   instructions?: string;
   takes?: string;
+  /** A Pi agent's model, as `provider/model-id`. Empty means Pi's own default. */
+  model?: string;
   /** An `mcpServers` object, or text to read one from: JSON, or one URL or command per line. */
   mcpServers?: unknown;
 }

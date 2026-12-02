@@ -30,6 +30,7 @@ export const PAGE_TOOLS: ReadonlySet<string> = new Set([
   'agent_start',
   'agent_connect',
   'agent_detail',
+  'agent_models',
   'agent_update',
   'agent_resume',
   'agent_mcp_check',

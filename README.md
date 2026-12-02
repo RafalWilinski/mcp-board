@@ -128,12 +128,13 @@ claims ready tasks in the agent's name, calls `run`, and mirrors the run onto
 the thread. The agent needs to know nothing about the board.
 
 ```
-run({ task, instructions?, context?, mcpServers? })
-match({ takes, tasks })        optional
+run({ task, instructions?, context?, mcpServers?, model? })
+match({ takes, tasks, model? })        optional
 ```
 
 `mcpServers` are the MCP servers the agent should have for the task, in the
-`mcpServers` shape Claude Desktop, Claude Code and Cursor share. `match` says
+`mcpServers` shape Claude Desktop, Claude Code and Cursor share. `model`, as
+`provider/model-id`, is for an agent that lets its caller choose; others ignore it. `match` says
 which of a list of tasks fit `takes`, a description of the work the agent is
 meant to take; see [Which agent takes what](#which-agent-takes-what).
 
@@ -264,8 +265,10 @@ panel lists its verdicts with a reason for each, under “tasks it judged”.
 Changing what it takes clears them, and it judges again. An agent without a
 `match` tool cannot be given one; it takes whatever is ready in its channel.
 
-Pi uses the credentials it already has (`pi`, then `/login`) and
-`PI_MODEL=provider/model-id` if set. It runs shell commands without asking, so
+Pi uses the credentials it already has (`pi`, then `/login`). The agent form
+picks its model: a provider (Anthropic, OpenAI, Baseten or DeepSeek) and one of
+that provider's best few models, or Pi's default, which is `PI_MODEL` if set.
+Changing an agent's model takes effect on its next task. It runs shell commands without asking, so
 give it a workspace you are happy for it to change (`PI_WORKSPACE`).
 
 ### Writing one

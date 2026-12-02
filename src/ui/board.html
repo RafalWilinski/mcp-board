@@ -315,6 +315,10 @@
   #agent-mcp-add { gap: 6px; padding: 0 12px; }
   .mcp-side button.go { color: var(--fg); font-weight: 600; }
   .mcp-add { display: flex; gap: 8px; margin-top: 8px; }
+  .model-pick { display: flex; gap: 8px; }
+  .model-pick > .select { flex: 1; min-width: 0; margin-top: 0; }
+  .model-pick > .select:last-child { flex: 1.6; }
+  .model-pick select { width: 100%; }
   .mcp-add textarea.input { min-height: 32px; height: 32px; padding: 6px 10px; resize: none; line-height: 1.4; }
   .verdict .sub { display: block; color: var(--mute); font-size: 12px; }
   .verdict[data-fits="true"] .sub b { color: var(--fg); font-weight: 600; }
@@ -461,6 +465,13 @@
       <label class="field" id="agent-url-field"><span>MCP endpoint</span><input class="input" id="agent-url" placeholder="http://127.0.0.1:4010/mcp" autocomplete="off" spellcheck="false"></label>
       <label class="field"><span>name</span><input class="input" id="agent-name" maxlength="32" autocomplete="off" spellcheck="false"></label>
       <label class="field select"><span>takes tasks from</span><select class="input" id="agent-channel"></select></label>
+      <div class="field" id="agent-model-field"><span>model</span>
+        <div class="model-pick">
+          <label class="field select"><select class="input" id="agent-provider" aria-label="Provider"></select></label>
+          <label class="field select"><select class="input" id="agent-model" aria-label="Model"></select></label>
+        </div>
+        <p class="help" id="agent-model-note" hidden></p>
+      </div>
       <label class="field" id="agent-takes-field"><span>the work it takes</span><textarea class="input" id="agent-takes" maxlength="2000" placeholder="Optional. For example: frontend and CSS work, nothing in the API. The agent checks each ready task against this and is handed only those that fit. Empty: anything ready."></textarea></label>
       <p class="help" id="agent-takes-note" hidden></p>
       <label class="field"><span>instructions</span><textarea class="input" id="agent-instructions" maxlength="4000" placeholder="Optional. Sent with every task, for example: Reply in German. Keep changes small and always add tests."></textarea></label>
@@ -541,6 +552,8 @@ const state = {
   mcpFormStatus: {}, // what checking the form's servers found, keyed by name
   agentMcp: null, // { name, status, checking } for the agent panel
   agentKind: 'pi', // the kind that form last showed
+  piProviders: null, // the providers and models a Pi agent can use, from agent_models, once asked
+  modelPick: '', // the model the agent form has picked, as provider/model-id; empty is Pi's default
 };
 
 function applyFocus() {
@@ -880,6 +893,7 @@ function openAgentForm() {
   nameTouched = false;
   fillChannels(state.channel);
   for (const id of ['agent-takes', 'agent-instructions', 'agent-mcp-input']) $(id).value = '';
+  state.modelPick = '';
   resetMcpForm();
   setAgentKind(state.agentKind);
 }
@@ -907,6 +921,7 @@ function openAgentEdit(name) {
   $('agent-name').value = name;
   $('agent-takes').value = info.takes ?? '';
   $('agent-instructions').value = info.instructions ?? '';
+  state.modelPick = info.model ?? '';
   $('agent-mcp-input').value = '';
   // Its servers are listed by name. Their configs stay on the board: the form can take one away or add one, not show one.
   resetMcpForm(info.mcpServers ?? []);
@@ -929,6 +944,8 @@ function setAgentKind(kind) {
   $('agent-takes-note').hidden = !blind;
   $('agent-takes-note').textContent = blind ? `${state.editing} cannot judge which tasks fit it: it has no match tool, so it takes whatever is ready in its channel.` : '';
   renderMcpForm();
+  $('agent-model-field').hidden = !(kind === 'pi' || (editing && info?.kind === 'pi'));
+  if (!$('agent-model-field').hidden) loadModels();
   for (const tab of document.querySelectorAll('#agent-kind .tab')) tab.setAttribute('aria-selected', String(tab.dataset.kind === kind));
   $('agent-form-meta').textContent = form.meta;
   $('agent-form-note').textContent = form.note;
@@ -945,6 +962,54 @@ function setAgentKind(kind) {
   render();
   $(kind === 'connect' ? 'agent-url' : 'agent-takes').focus();
 }
+
+// ── Pi's model ───────────────────────────────────────────────────────────
+
+/** Asks once which providers and models a Pi agent can use, then fills the two dropdowns. */
+async function loadModels() {
+  renderModelPick();
+  if (state.piProviders) return;
+  try {
+    const result = await transport.call('agent_models', {});
+    state.piProviders = result.providers ?? [];
+  } catch {
+    state.piProviders = [];
+  }
+  renderModelPick();
+}
+
+/** Provider, then model. The model list holds that provider's best few, plus the agent's own if it is not one of them. */
+function renderModelPick() {
+  const providers = state.piProviders;
+  const [provider = '', ...rest] = state.modelPick ? state.modelPick.split('/') : [];
+  const modelId = rest.join('/');
+  const known = providers?.find((entry) => entry.id === provider);
+  $('agent-provider').innerHTML = [`<option value="">Pi’s default</option>`,
+    ...(providers ?? []).map((entry) => `<option value="${esc(entry.id)}"${entry.id === provider ? ' selected' : ''}>${esc(entry.label)}${entry.loggedIn ? '' : ' (not logged in)'}</option>`),
+    ...(provider && !known ? [`<option value="${esc(provider)}" selected>${esc(provider)}</option>`] : [])].join('');
+  const models = [...(known?.models ?? [])];
+  if (modelId && !models.some((model) => model.id === modelId)) models.push({ id: modelId, name: modelId });
+  $('agent-model').innerHTML = provider
+    ? models.map((model) => `<option value="${esc(model.id)}"${model.id === modelId ? ' selected' : ''}>${esc(model.name)}</option>`).join('')
+    : `<option value="">${providers ? 'whatever Pi is set to use' : 'loading…'}</option>`;
+  $('agent-model').disabled = !provider;
+  const note = !providers ? ''
+    : provider && known && !known.loggedIn ? `Pi is not logged in to ${known.label}. Run pi and /login, or set its API key, before picking it.`
+      : !provider ? 'Pi’s own default, from its settings. Pick a provider to choose the model yourself.' : '';
+  $('agent-model-note').textContent = note;
+  $('agent-model-note').hidden = !note;
+}
+
+$('agent-provider').addEventListener('change', () => {
+  const id = $('agent-provider').value;
+  const first = state.piProviders?.find((entry) => entry.id === id)?.models[0]?.id;
+  state.modelPick = id && first ? `${id}/${first}` : '';
+  renderModelPick();
+});
+$('agent-model').addEventListener('change', () => {
+  const provider = $('agent-provider').value;
+  state.modelPick = provider ? `${provider}/${$('agent-model').value}` : '';
+});
 
 // ── MCP servers ──────────────────────────────────────────────────────────
 
@@ -1671,6 +1736,7 @@ function renderAgent() {
   const facts = [
     ['kind', info.kind === 'pi' ? 'Pi, started by this board' : 'MCP server, connected by URL'],
     ['endpoint', esc(info.url)],
+    ...(info.kind === 'pi' ? [['model', info.model ? esc(info.model) : '<span class="tag">Pi’s default</span>']] : []),
     ['takes tasks from', info.channel ? `#${esc(info.channel)}` : 'every channel'],
     ['the work it takes', info.takes ? esc(info.takes) : `<span class="tag">anything ready${info.matches ? '' : '; it cannot judge which tasks fit it'}</span>`],
     ['instructions', info.instructions ? esc(info.instructions) : '<span class="tag">none</span>'],
@@ -2054,6 +2120,7 @@ document.addEventListener('click', async (event) => {
       channel: editing ? $('agent-channel').value : $('agent-channel').value || undefined,
       takes: $('agent-takes').disabled ? undefined : field('agent-takes'),
       instructions: field('agent-instructions'),
+      model: $('agent-model-field').hidden ? undefined : editing ? state.modelPick : state.modelPick || undefined,
       // A new agent gets the servers added here. One being changed keeps its own, with these added and those taken away.
       ...(editing ? { addMcpServers: servers, removeMcpServers: removed.length ? removed : undefined } : { mcpServers: servers }),
     });

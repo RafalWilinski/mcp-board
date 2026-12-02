@@ -12,6 +12,8 @@
  *   PI_AGENT_NAME   the agent's name                  pi
  *   PI_WORKSPACE    directory Pi works in             ./workspace
  *   PI_MODEL        provider/model-id                 Pi's own default
+ *                   (a `model` sent with a run or match overrides it; an
+ *                   empty one means Pi's own default)
  *   PI_INSTRUCTIONS standing instructions, on top of any sent with a run
  *   PI_SKIP_CHECK   set to start without checking that Pi has a model it can
  *                   use (the test suite does, so it runs without a Pi login)
@@ -33,6 +35,8 @@ import { checkPi, matchTasks, runPi } from './pi-session.ts';
 const name = process.env.PI_AGENT_NAME || 'pi';
 const workspace = resolve(process.env.PI_WORKSPACE || 'workspace');
 const standing = process.env.PI_INSTRUCTIONS?.trim();
+/** The model a caller sent wins, an empty one included; with none sent, PI_MODEL. Undefined is Pi's own default. */
+const modelFor = (sent: string | undefined) => (sent !== undefined ? sent.trim() : process.env.PI_MODEL) || undefined;
 const log = (line: string) => console.log(`${new Date().toISOString().slice(11, 19)}  ${line}`);
 
 mkdirSync(workspace, { recursive: true });
@@ -52,8 +56,8 @@ const agent = serveAgent({
   description:
     'A coding agent built on Pi. It works in a workspace folder with file and shell tools: it writes and edits code, runs commands and tests, and reports what it did.',
   port: Number(process.env.PORT ?? 0),
-  async match(takes, tasks, signal) {
-    const verdicts = await matchTasks({ name, cwd: workspace, model: process.env.PI_MODEL || undefined, takes, tasks, signal });
+  async match(takes, tasks, signal, model) {
+    const verdicts = await matchTasks({ name, cwd: workspace, model: modelFor(model), takes, tasks, signal });
     const fits = verdicts.filter((verdict) => verdict.fits).length;
     log(`match: ${fits} of ${tasks.length} tasks fit`);
     return verdicts;
@@ -62,10 +66,11 @@ const agent = serveAgent({
     log(`run: ${job.task.split('\n')[0]}`);
     const servers = Object.keys(job.mcpServers ?? {});
     if (servers.length) log(`  MCP servers: ${servers.join(', ')}`);
+    const model = modelFor(job.model);
     const result = await runPi({
       name,
       cwd: workspace,
-      model: process.env.PI_MODEL || undefined,
+      model,
       prompt: job.task,
       instructions: [standing, job.instructions].filter(Boolean).join('\n') || undefined,
       mcpServers: job.mcpServers,

@@ -5,7 +5,7 @@
  * (protocol revision 2026-07-28) with one tool, `run`. That is the whole
  * contract an agent needs to work for the board, or for any other MCP client:
  *
- *   run({ task, instructions?, context?, mcpServers? })
+ *   run({ task, instructions?, context?, mcpServers?, model? })
  *     Starts the work. A client that supports MCP Tasks gets a task handle
  *     back at once; others wait for the result inside the call. An agent
  *     that already has a run going answers with an error result whose
@@ -14,7 +14,7 @@
  *     in the `mcpServers` shape MCP clients share, are servers whose tools the
  *     agent should have for this run; an agent that cannot use them ignores them.
  *
- *   match({ takes, tasks })                                         optional
+ *   match({ takes, tasks, model? })                                 optional
  *     Says which of the tasks fit `takes`, a description of the work the
  *     agent is meant to take. The board asks before it hands an agent work,
  *     so each agent gets the tasks that fit it. An agent without `match`
@@ -59,6 +59,8 @@ export interface AgentJob {
   context?: Json;
   /** MCP servers whose tools the agent should have for this job, keyed by name, in the shared `mcpServers` shape. */
   mcpServers?: Record<string, Json>;
+  /** The model to use, as `provider/model-id`, for an agent that lets its caller choose. Empty: its own default. */
+  model?: string;
 }
 
 /** A task as `match` sees it. */
@@ -78,7 +80,12 @@ export interface MatchVerdict {
 }
 
 /** Judges which tasks fit `takes`. Return a verdict for every task. */
-export type AgentMatcher = (takes: string, tasks: MatchTask[], signal: AbortSignal) => Promise<MatchVerdict[]>;
+export type AgentMatcher = (takes: string, tasks: MatchTask[], signal: AbortSignal, model?: string) => Promise<MatchVerdict[]>;
+
+const MODEL_FIELD = z
+  .string()
+  .optional()
+  .describe('The model to use, as provider/model-id, for an agent that lets its caller choose. Empty: its own default.');
 
 /** What a running job can do besides its work. */
 export interface AgentRun {
@@ -170,6 +177,7 @@ export function serveAgent(options: ServeAgentOptions): { url: string; stop: () 
               .record(z.string(), z.record(z.string(), z.unknown()))
               .optional()
               .describe('MCP servers whose tools to use for this task, keyed by name, in the `mcpServers` shape MCP clients share: `{ command, args, env }` or `{ url, headers }`.'),
+            model: MODEL_FIELD,
           }),
         },
         async (args, ctx) => {
@@ -233,7 +241,7 @@ export function serveAgent(options: ServeAgentOptions): { url: string; stop: () 
 
           busy = true;
           const work: Promise<CallToolResult> = options
-            .run({ task: args.task, instructions: args.instructions, context: args.context, mcpServers: args.mcpServers }, run)
+            .run({ task: args.task, instructions: args.instructions, context: args.context, mcpServers: args.mcpServers, model: args.model }, run)
             .then(
               (outcome): CallToolResult => ({ content: [{ type: 'text', text: outcome }], structuredContent: { outcome } }),
               // A run that fails is still a finished tool call: the task completes with an error result.
@@ -270,12 +278,13 @@ export function serveAgent(options: ServeAgentOptions): { url: string; stop: () 
                 )
                 .min(1)
                 .max(50),
+              model: MODEL_FIELD,
             }),
             annotations: { readOnlyHint: true },
           },
           async (args, ctx) => {
             try {
-              const verdicts = await matcher(args.takes, args.tasks, ctx.mcpReq.signal);
+              const verdicts = await matcher(args.takes, args.tasks, ctx.mcpReq.signal, args.model);
               const known = new Set(args.tasks.map((task) => task.id));
               const matches = verdicts.filter((verdict) => known.has(verdict.id));
               const fits = matches.filter((verdict) => verdict.fits).map((verdict) => verdict.id);

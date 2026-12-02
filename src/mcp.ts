@@ -20,6 +20,7 @@ import { EXT_EVENTS, EXT_TASKS, SERVER_INFO, declaresExtension, envelopeOf, supp
 import { allowTaskResults, registerTaskMethods } from './tasks.ts';
 import type { TaskStore } from './tasks.ts';
 import { embeddedHtml } from './ui.ts';
+import { piModelChoices } from './pi-models.ts';
 import type { InlineWaits } from './waits.ts';
 import type { WireLog } from './wire.ts';
 
@@ -753,6 +754,11 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
       .max(2_000)
       .optional()
       .describe('The work this agent is meant to take, in plain language, e.g. “frontend and CSS bugs, nothing in the API”. The agent judges each ready task against it and is handed only those that fit. Empty: anything ready in its channel.');
+    const modelField = z
+      .string()
+      .max(200)
+      .optional()
+      .describe('A Pi agent’s model, as provider/model-id, e.g. anthropic/claude-sonnet-5-5. Empty: Pi’s own default.');
     const mcpServersField = z
       .union([z.string(), z.record(z.string(), z.unknown())])
       .optional()
@@ -770,6 +776,7 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
           channel: z.string().optional().describe('Only take tasks from this channel and those nested under it.'),
           instructions: z.string().max(4_000).optional().describe('Standing instructions sent to the agent with every task.'),
           takes: takesField,
+          model: modelField,
           mcpServers: mcpServersField,
           agent: agentField,
         }),
@@ -807,6 +814,22 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
 
     registerAppTool(
       mcp,
+      'agent_models',
+      {
+        title: 'Models for a Pi agent',
+        description: 'Used by the board UI’s agent form: the providers a Pi agent can use, whether Pi is logged in to each, and the few models of each worth picking, best first.',
+        inputSchema: z.object({}),
+        annotations: { readOnlyHint: true },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async () => {
+        const providers = await piModelChoices();
+        return ok(providers.map((provider) => `${provider.label}${provider.loggedIn ? '' : ' (not logged in)'}: ${provider.models.map((model) => model.id).join(', ')}`).join('\n'), { providers });
+      },
+    );
+
+    registerAppTool(
+      mcp,
       'agent_detail',
       {
         title: 'One agent in full',
@@ -834,6 +857,7 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
           channel: z.string().optional().describe('Only take tasks from this channel and those nested under it. Empty: every channel.'),
           instructions: z.string().max(4_000).optional(),
           takes: takesField,
+          model: modelField,
           mcpServers: mcpServersField.describe('Replaces all of the agent’s MCP servers. Same forms as when adding an agent.'),
           addMcpServers: mcpServersField.describe('MCP servers to add, or to replace those of the same name with. Same forms as mcpServers.'),
           removeMcpServers: z.array(z.string()).optional().describe('Names of MCP servers to take away.'),
@@ -843,7 +867,7 @@ export function createBoardServer({ board, tasks, agents, connect, wire, page = 
       },
       async (args, ctx) => {
         const { name, agent, ...settings } = args;
-        const updated = agents.update(name, settings, who(agent, ctx));
+        const updated = await agents.update(name, settings, who(agent, ctx));
         return ok(`Updated ${updated.name}.`, { agent: updated, agents: agents.list() });
       },
     );
