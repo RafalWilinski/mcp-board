@@ -315,6 +315,8 @@
   #agent-mcp-add { gap: 6px; padding: 0 12px; }
   .mcp-side button.go { color: var(--fg); font-weight: 600; }
   .mcp-add { display: flex; gap: 8px; margin-top: 8px; }
+  .mcp-popular { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .mcp-popular .chip-btn { height: 26px; padding: 0 9px; font-size: 12px; }
   .model-pick { display: flex; gap: 8px; }
   .model-pick > .select { flex: 1; min-width: 0; margin-top: 0; }
   .model-pick > .select:last-child { flex: 1.6; }
@@ -481,6 +483,7 @@
           <textarea class="input" id="agent-mcp-input" rows="1" aria-label="Add an MCP server" placeholder="a URL, a command, or an mcpServers block" autocomplete="off" spellcheck="false"></textarea>
           <button class="btn" id="agent-mcp-add"><svg class="i" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9"/></svg><span>add</span></button>
         </div>
+        <div class="mcp-popular" id="agent-mcp-popular" aria-label="Popular MCP servers"></div>
         <p class="help">Their tools are the agent’s on every task. Paste a URL such as https://mcp.linear.app/mcp, a command such as npx -y @playwright/mcp, the <code>claude mcp add …</code> line from a server’s instructions, or the mcpServers block from Claude Desktop, Claude Code or Cursor. To name one yourself, start the line with the name and a colon.</p>
       </div>
       <p class="help" id="agent-form-note"></p>
@@ -1032,6 +1035,48 @@ function renderMcpForm() {
     ...Object.keys(state.mcpDraft).map((name) => mcpRow(name, state.mcpFormStatus[name]?.where, state.mcpFormStatus[name], 'form')),
   ];
   paint('agent-mcp', rows.join(''));
+  // The popular ones not added yet, one click each.
+  const has = new Set([...kept.map((server) => server.name), ...Object.keys(state.mcpDraft)]);
+  paint('agent-mcp-popular', POPULAR_MCP.filter((server) => !has.has(server.name))
+    .map((server) => `<button class="chip-btn" data-mcp-popular="${server.name}" title="${esc(server.hint)}">+ ${esc(server.label)}</button>`).join(''));
+}
+
+/**
+ * Popular MCP servers, one click to add. Those reached by URL sign in with the board's “sign in” button, except
+ * GitHub, whose sign-in does not let other apps register: it takes a token instead, pasted in place of the
+ * placeholder.
+ */
+const POPULAR_MCP = [
+  { name: 'github', label: 'GitHub', line: 'claude mcp add --transport http github https://api.githubcopilot.com/mcp/ --header "Authorization: Bearer YOUR_GITHUB_TOKEN"', token: 'YOUR_GITHUB_TOKEN', hint: 'Repos, issues, pull requests. Needs a GitHub token: gh auth token, or a fine-grained one.' },
+  { name: 'linear', label: 'Linear', line: 'linear: https://mcp.linear.app/mcp', hint: 'Issues and projects. Sign in after adding.' },
+  { name: 'notion', label: 'Notion', line: 'notion: https://mcp.notion.com/mcp', hint: 'Pages and databases. Sign in after adding.' },
+  { name: 'sentry', label: 'Sentry', line: 'sentry: https://mcp.sentry.dev/mcp', hint: 'Errors and issues. Sign in after adding.' },
+  { name: 'atlassian', label: 'Jira & Confluence', line: 'atlassian: https://mcp.atlassian.com/v1/mcp', hint: 'Atlassian’s Jira and Confluence. Sign in after adding.' },
+  { name: 'supabase', label: 'Supabase', line: 'supabase: https://mcp.supabase.com/mcp', hint: 'Databases, SQL and projects. Sign in after adding.' },
+  { name: 'stripe', label: 'Stripe', line: 'stripe: https://mcp.stripe.com', hint: 'Payments, customers and the Stripe docs. Sign in after adding.' },
+  { name: 'vercel', label: 'Vercel', line: 'vercel: https://mcp.vercel.com', hint: 'Projects, deployments and logs. Sign in after adding.' },
+  { name: 'playwright', label: 'Playwright', line: 'playwright: npx -y @playwright/mcp@latest', hint: 'A browser the agent drives. Runs here with npx.' },
+  { name: 'context7', label: 'Context7', line: 'context7: https://mcp.context7.com/mcp', hint: 'Up-to-date docs for libraries. No sign-in.' },
+];
+
+/** Adds a popular server: at once, or, for one that needs a token, by putting its line in the box to finish. */
+async function addPopularMcp(name) {
+  const server = POPULAR_MCP.find((entry) => entry.name === name);
+  if (!server) return;
+  const input = $('agent-mcp-input');
+  if (server.token) {
+    input.value = server.line;
+    input.focus();
+    const at = server.line.indexOf(server.token);
+    input.setSelectionRange(at, at + server.token.length);
+    notify(`Paste a ${server.label} token in place of ${server.token}, then add.`);
+    return;
+  }
+  // Whatever was typed in the box stays there.
+  const typed = input.value;
+  input.value = server.line;
+  const added = await addMcp();
+  if (!added || typed) input.value = typed;
 }
 
 /** Reads what was pasted, checks it, and adds it to the form. Resolves to false when it could not be read. */
@@ -2135,6 +2180,8 @@ document.addEventListener('click', async (event) => {
         openAgent(result.agent.name);
       } else openThread(null);
     }
+  } else if (target.dataset.mcpPopular) {
+    await addPopularMcp(target.dataset.mcpPopular);
   } else if (target.id === 'agent-mcp-add') {
     await addMcp();
   } else if (target.dataset.mcpRemove) {

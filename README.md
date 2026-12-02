@@ -221,6 +221,12 @@ paste any of these and press **add**:
   it, never run
 - the `mcpServers` block from Claude Desktop, Claude Code or Cursor, as it is
 
+Or click one of the popular servers under the box to add it at once: GitHub,
+Linear, Notion, Sentry, Jira & Confluence, Supabase, Stripe, Vercel, Playwright
+and Context7. Those reached by URL sign in with **sign in**. GitHub's sign-in
+does not let other apps register, so its button puts the line in the box for
+you to paste a token into (`gh auth token` prints one).
+
 A command's first word is the program to start, so `github-mcp-server stdio`
 runs `github-mcp-server`. To give a server a name of your own, start the line
 with it and a colon: `files: mcp-server-filesystem /some/folder`. What cannot
