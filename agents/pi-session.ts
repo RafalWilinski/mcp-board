@@ -60,6 +60,18 @@ export interface PiResult {
 const OWN_TOOLS = ['report_progress', 'ask_requester'];
 const clip = (text: string, length: number) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
 
+/**
+ * Pi does not throw when the model call fails: it ends the turn with an assistant message whose stopReason is
+ * "error". Without this, a provider that refuses every request (out of credit, bad key) reads as "no outcome".
+ */
+function modelError(messages: Json[]): string | undefined {
+  const last = [...messages].reverse().find((message) => message.role === 'assistant');
+  if (last?.stopReason !== 'error') return undefined;
+  const raw = String(last.errorMessage ?? 'the model call failed');
+  const detail = raw.match(/"message"\s*:\s*"([^"]+)"/)?.[1] ?? raw;
+  return `${last.provider}/${last.model} refused the request: ${clip(detail, 300)}`;
+}
+
 let runtime: Promise<ModelRuntime> | undefined;
 
 async function pickModel(wanted: string | undefined) {
@@ -209,6 +221,8 @@ export async function runPi(job: PiJob): Promise<PiResult> {
   try {
     if (job.signal?.aborted) return { model: '', toolCalls: 0, tokens: 0, cost: 0 };
     await session.prompt(job.prompt);
+    const failure = job.signal?.aborted ? undefined : modelError(session.messages as Json[]);
+    if (failure) throw new Error(failure);
     const stats = session.getSessionStats();
     return {
       outcome: job.signal?.aborted ? undefined : session.getLastAssistantText()?.trim() || undefined,
@@ -268,6 +282,8 @@ ${JSON.stringify(tasks, null, 1)}
 
 For every task, decide whether it fits that description. Judge by what the task asks for, not by its wording alone. When the description excludes something, a task that is mainly that does not fit.
 Answer with a JSON array and nothing else, one entry per task: [{"id": "...", "fits": true, "reason": "a few words"}]`);
+    const failure = modelError(session.messages as Json[]);
+    if (failure) throw new Error(failure);
     const text = session.getLastAssistantText() ?? '';
     const json = text.slice(text.indexOf('['), text.lastIndexOf(']') + 1);
     const parsed = JSON.parse(json) as Array<{ id?: unknown; fits?: unknown; reason?: unknown }>;
