@@ -307,8 +307,12 @@
   .mcp-side { flex: none; display: flex; align-items: baseline; gap: 10px; font-size: 12px; white-space: nowrap; }
   .mcp-side span { color: var(--mid); }
   .mcp-side span[data-s="failed"], .mcp-side span[data-s="needs sign-in"] { color: var(--alert); }
-  .mcp-side button { color: var(--mute); text-decoration: underline; text-underline-offset: 3px; }
+  .mcp-side button, .section-title button[data-mcp-recheck] { display: inline-flex; align-items: center; gap: 4px; text-decoration: none; }
+  .mcp-side button { color: var(--mute); }
+  .mcp-side button span, .section-title button[data-mcp-recheck] span { text-decoration: underline; text-underline-offset: 3px; }
   .mcp-side button:hover { color: var(--fg); }
+  .mcp-side svg.i, .section-title button[data-mcp-recheck] svg.i { width: 12px; height: 12px; }
+  #agent-mcp-add { gap: 6px; padding: 0 12px; }
   .mcp-side button.go { color: var(--fg); font-weight: 600; }
   .mcp-add { display: flex; gap: 8px; margin-top: 8px; }
   .mcp-add textarea.input { min-height: 32px; height: 32px; padding: 6px 10px; resize: none; line-height: 1.4; }
@@ -464,7 +468,7 @@
         <div id="agent-mcp"></div>
         <div class="mcp-add">
           <textarea class="input" id="agent-mcp-input" rows="1" aria-label="Add an MCP server" placeholder="a URL, a command, or an mcpServers block" autocomplete="off" spellcheck="false"></textarea>
-          <button class="btn" id="agent-mcp-add">add</button>
+          <button class="btn" id="agent-mcp-add"><svg class="i" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 2.5v9M2.5 7h9"/></svg><span>add</span></button>
         </div>
         <p class="help">Their tools are the agent’s on every task. Paste a URL such as https://mcp.linear.app/mcp, a command such as npx -y @playwright/mcp, the <code>claude mcp add …</code> line from a server’s instructions, or the mcpServers block from Claude Desktop, Claude Code or Cursor. To name one yourself, start the line with the name and a colon.</p>
       </div>
@@ -947,8 +951,8 @@ function setAgentKind(kind) {
 /** One server as a row: its name and where it is, what checking it found, and what can be done about it. */
 function mcpRow(name, where, status, scope) {
   const label = !status ? (status === null ? 'checking…' : '') : status.state === 'connected' ? `${status.tools.length} ${status.tools.length === 1 ? 'tool' : 'tools'}` : status.state;
-  const signIn = status?.state === 'needs sign-in' ? `<button class="go" data-mcp-sign-in="${esc(name)}" data-scope="${scope}">sign in</button>` : '';
-  const remove = scope === 'form' ? `<button data-mcp-remove="${esc(name)}">remove</button>` : '';
+  const signIn = status?.state === 'needs sign-in' ? `<button class="go" data-mcp-sign-in="${esc(name)}" data-scope="${scope}">${ICON_SIGN_IN}<span>sign in</span></button>` : '';
+  const remove = scope === 'form' ? `<button data-mcp-remove="${esc(name)}">${ICON_REMOVE}<span>remove</span></button>` : '';
   const error = status?.state === 'failed' && status.error ? `<small class="bad">${esc(status.error)}</small>` : '';
   const tools = status?.state === 'connected' && status.tools.length ? ` title="${esc(status.tools.join(', '))}"` : '';
   return `<div class="mcp"><div class="mcp-main"><b>${esc(name)}</b><small>${esc(where ?? status?.where ?? '')}</small>${error}</div>
@@ -972,7 +976,7 @@ async function addMcp() {
   if (!text) return true;
   const button = $('agent-mcp-add');
   button.disabled = true;
-  button.textContent = 'checking';
+  button.lastElementChild.textContent = 'checking';
   try {
     const result = await transport.call('agent_mcp_check', { mcpServers: text });
     Object.assign(state.mcpDraft, result.mcpServers);
@@ -986,7 +990,7 @@ async function addMcp() {
     return false;
   } finally {
     button.disabled = false;
-    button.textContent = 'add';
+    button.lastElementChild.textContent = 'add';
   }
 }
 
@@ -1131,6 +1135,10 @@ const STATE_ICON = {
 };
 const ICON_TASK = icon('<rect x="2" y="2" width="10" height="10"/><path d="M4.6 7.2l1.6 1.6 3-3.4"/>');
 const ICON_CHEVRONS = icon('<path d="M4.5 5.5L7 3l2.5 2.5M4.5 8.5L7 11l2.5-2.5"/>');
+const ICON_ADD = icon('<path d="M7 2.5v9M2.5 7h9"/>');
+const ICON_REMOVE = icon('<path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/>');
+const ICON_SIGN_IN = icon('<path d="M8 2.5h3.5v9H8M2.5 7h6M6.2 4.6L8.6 7 6.2 9.4"/>');
+const ICON_RECHECK = icon('<path d="M11.4 7a4.4 4.4 0 1 1-1.3-3.1M11.4 2.3v2.6H8.8"/>');
 /** The task list's groups, most urgent first. */
 const GROUPS = [
   ['question', 'needs an answer'],
@@ -1681,7 +1689,7 @@ function renderAgent() {
   const servers = info.mcpServers ?? [];
   const mcpState = state.agentMcp?.name === info.name ? state.agentMcp : null;
   const mcp = servers.length
-    ? `<div class="section-title"><span>MCP servers</span><button data-mcp-recheck>${mcpState?.checking ? 'checking…' : 'check again'}</button></div>
+    ? `<div class="section-title"><span>MCP servers</span><button data-mcp-recheck>${ICON_RECHECK}<span>${mcpState?.checking ? 'checking…' : 'check again'}</span></button></div>
        ${servers.map(({ name, where }) => mcpRow(name, where, mcpState ? (mcpState.status.find((entry) => entry.name === name) ?? (mcpState.checking ? null : undefined)) : null, 'panel')).join('')}
        <p class="help">Their tools are the agent’s on every task.${info.kind === 'pi' ? '' : ' Checked from this machine; the agent connects from wherever it runs.'}</p>`
     : '';
